@@ -310,7 +310,7 @@ The `--format` flag controls terminal output:
 The analysis queue runs session insights asynchronously to prevent blocking hooks and the UI.
 
 ```bash
-# Show queue status (pending, processing, completed, failed counts)
+# Show queue status (pending, processing, batched, completed, failed counts)
 code-insights queue status
 
 # Machine-readable JSON output
@@ -319,6 +319,10 @@ code-insights queue status --quiet
 # Process pending items in foreground
 code-insights queue process
 code-insights queue process --opencode
+
+# Submit pending queue items as an asynchronous batch job (Mistral or OpenRouter)
+code-insights queue process --batch --provider mistral
+code-insights queue process --batch --provider openrouter --wait
 
 # Retry failed analysis for a specific session
 code-insights queue retry <session_id>
@@ -334,8 +338,39 @@ code-insights queue prune --days 14
 **Queue States:**
 - `pending` — waiting to be processed
 - `processing` — currently running analysis
+- `batched` — claimed by an in-flight batch job (`batch_id` set; skipped by background queue workers)
 - `completed` — successfully analyzed
 - `failed` — analysis failed (retry available)
+
+### Batch Analysis
+
+Run asynchronous batch session analysis (`session` and `prompt_quality` passes) via **Mistral** (`MISTRAL_API_KEY`) or **OpenRouter** (`OPENROUTER_API_KEY`):
+
+```bash
+# Submit pending queue items as a batch job (async)
+code-insights batch submit --provider mistral
+
+# Submit unanalyzed sessions filtered by project/limit and poll until completion
+code-insights batch submit --provider openrouter --unanalyzed --project my-app --limit 25 --wait
+
+# Check status of a batch job (or list recent batch jobs)
+code-insights batch status
+code-insights batch status <batch_id>
+
+# Collect and persist results for completed batch job(s)
+code-insights batch collect
+code-insights batch collect <batch_id>
+
+# Cancel a batch job and release queued sessions back to pending
+code-insights batch cancel <batch_id>
+```
+
+**Batch Options & Behavior:**
+- `--provider <mistral|openrouter>` — Batch provider (defaults to `dashboard.llm.provider` if configured as `mistral` or `openrouter`)
+- `--model <id>` — Model ID (defaults to configured model for that provider, or `mistral-small-latest` / `openai/gpt-4o-mini`)
+- `--wait` / `--poll-interval <seconds>` — Poll until completion (default 15s). Pressing `Ctrl+C` (`SIGINT`) stops polling without cancelling the remote job so you can resume with `code-insights batch collect <batch_id>`
+- `--unanalyzed`, `--project <name>`, `--limit <n>`, `-q/--quiet` — Filter target sessions or emit JSON output
+- **Oversized & Chunked Batches:** Sessions exceeding the single-call input token budget (80,000 tokens) are skipped and left `pending` in `analysis_queue`; requests exceeding provider per-batch limits (`10000` Mistral, `5000` OpenRouter) are automatically split into multiple tracked batch jobs.
 
 ### Embeddings
 
@@ -494,12 +529,14 @@ code-insights config llm
 
 | Provider | Models | Requires API Key |
 |----------|--------|-----------------|
-| Anthropic | claude-opus-4-6, claude-sonnet-4-6, etc. | Yes |
-| OpenAI | gpt-4o, gpt-4o-mini, etc. | Yes |
-| Google Gemini | gemini-2.0-flash, gemini-2.0-pro, etc. | Yes |
+| Anthropic | claude-opus-4-6, claude-sonnet-4-6, etc. | Yes (`ANTHROPIC_API_KEY`) |
+| OpenAI | gpt-4o, gpt-4o-mini, etc. | Yes (`OPENAI_API_KEY`) |
+| Google Gemini | gemini-2.0-flash, gemini-2.0-pro, etc. | Yes (`GEMINI_API_KEY`) |
+| Mistral | mistral-small-latest, codestral-latest, etc. (supports `batch`) | Yes (`MISTRAL_API_KEY`) |
+| OpenRouter | openai/gpt-4o-mini, anthropic/claude-3.5-sonnet, etc. (supports `batch`) | Yes (`OPENROUTER_API_KEY`) |
 | Ollama | llama3.2, qwen2.5-coder, etc. | No (local) |
 
-API keys are stored in `~/.code-insights/config.json` (mode 0o600, readable only by you).
+API keys are read from environment variables first (or held in memory for the current session only — never written to disk); provider and model preferences are stored in `~/.code-insights/config.json` (mode `0o600`, readable only by you).
 
 **New dependencies (v4.7.0):**
 - `@ax-llm/ax` — GEPA prompt optimization framework

@@ -64,7 +64,7 @@ code-insights/
 
 ### CLI Directory Detail (`/cli/src/`)
 
-- `commands/` — CLI commands (init, sync, status, dashboard, reset, install-hook, config, reflect, telemetry, insights)
+- `commands/` — CLI commands (init, sync, status, dashboard, reset, install-hook, config, reflect, telemetry, insights, queue, batch)
 - `commands/stats/` — Stats command suite (4-layer architecture):
   - `data/types.ts` — `StatsDataSource` interface, `SessionRow`, error classes
   - `data/source.ts` — Data source factory
@@ -82,7 +82,10 @@ code-insights/
 - `parser/titles.ts` — Smart session title generation (5-tier fallback strategy)
 - `db/` — SQLite schema, migrations, query functions
 - `db/queue.ts` — Analysis queue operations (enqueue, claim, mark completed/failed, status)
+- `db/batch.ts` — Batch job & item persistence (`batch_jobs`, `batch_items`, queue linking/release)
 - `analysis/queue-worker.ts` — Background worker for processing analysis queue items
+- `analysis/batch-runner.ts` — Async batch request builder and result collector
+- `llm/batch/` — Shared `BatchClient` interface with Mistral (`@mistralai/mistralai`) and OpenRouter (`@openrouter/sdk`) adapters
 - `utils/config.ts` — Configuration management (~/.code-insights/config.json)
 - `utils/device.ts` — Device ID generation, git remote detection, stable project IDs
 - `utils/paths.ts` — Virtual path handling (shared by sync and stats)
@@ -130,7 +133,7 @@ Providers are registered in `providers/registry.ts`. To add a new source tool:
 - **Location:** `~/.code-insights/data.db`
 - **Mode:** WAL (concurrent reads during CLI sync)
 - **Driver:** better-sqlite3 (synchronous, fast, no async overhead)
-- **Schema:** Versioned migrations (V1–V18) applied on startup. V17 adds the chat tables; V18 adds `student_identity` and `prompt_version_id` provenance columns to `insights` and `session_facets` (labels and optimization tables follow as V19 and V20)
+- **Schema:** Versioned migrations (V1–V19) applied on startup. V17 adds the chat tables; V18 adds `student_identity` and `prompt_version_id` provenance columns to `insights` and `session_facets`; V19 adds `batch_jobs`, `batch_items`, and `analysis_queue.batch_id` for async batch processing.
 - **Timestamps:** ISO 8601 strings
 
 ### Tables
@@ -146,7 +149,9 @@ Providers are registered in `providers/registry.ts`. To add a new source tool:
 | `session_facets` | Cross-session facet data (friction, patterns, workflow); V18 adds `student_identity` and `prompt_version_id` provenance | V3, V18 |
 | `reflect_snapshots` | Cached synthesis results, composite PK `(period, project_id, source_tool)` | V4 |
 | `analysis_usage` | Per-session LLM analysis cost data, composite PK `(session_id, analysis_type)` | V7, V8 |
-| `analysis_queue` | Analysis job queue for background processing, PK `session_id`, status lifecycle: pending → processing → completed/failed with retry logic | V9 |
+| `analysis_queue` | Analysis job queue for background processing, PK `session_id`, status lifecycle: pending → processing \| batched → completed/failed with retry logic; V19 adds `batch_id` | V9, V19 |
+| `batch_jobs` | Asynchronous batch analysis job metadata, remote job IDs, progress counts, and estimated/actual costs | V19 |
+| `batch_items` | Per-request batch tracking (`<sessionId>:<pass>`) linking `batch_jobs` and `sessions` with provenance | V19 |
 | `embedding_metadata` | Provenance for computed embeddings (model, dim, source text, parent_chunk_id) | V11, V14 |
 | `vec_analysis_chunks` | sqlite-vec virtual table for analysis chunk KNN search (parent/child chunks) | V13 |
 | `entity_chunks` | Parent/child RAG chunks for insights and messages | V14 |
@@ -478,9 +483,10 @@ Dashboard Polling ← /api/analysis/queue ← getQueueStatus() ← Status Update
 
 ### Queue Lifecycle
 
-**Status Flow:** `pending` → `processing` → `completed` | `failed`
+**Status Flow:** `pending` → `processing` | `batched` → `completed` | `failed`
 - Failed jobs retry up to 3 attempts before permanent failure
 - Stale processing jobs (>10 minutes) reset to pending on worker startup
+- In-flight batched items (`batch_id IS NOT NULL` / `status = 'batched'`) are skipped by `claimNext()` and `resetStale()` so background workers never steal or reset them
 - Queue uses session_id as PRIMARY KEY (no duplicate jobs)
 
 **Queue Operations (`cli/src/db/queue.ts`):**

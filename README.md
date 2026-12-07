@@ -76,6 +76,8 @@ code-insights dashboard       # Start visual dashboard at http://localhost:7890
 | `uninstall-hook` | Remove auto-sync hooks | `--target [claude|vibe|opencode]` |
 | `sync` | Discover & import sessions | `--source [claude\|cursor\|copilot]` |
 | `insights [id]` | Run AI analysis on session | `--force`, `--opencode`, `--claude`, `--native`, `--format [rich|json|quiet]` |
+| `queue` | Manage background analysis queue | `status`, `process [--batch]`, `retry`, `prune` |
+| `batch` | Async batch analysis (Mistral & OpenRouter) | `submit`, `status`, `collect`, `cancel`, `--wait` |
 | `reflect` | Compile cross-session synthesis | `--week [YYYY-W##]` |
 | `stats` | Fast terminal analytics & comparison | `overview`, `cost`, `compare`, `today`, `projects` |
 | `config` | Configure providers & subscription plans | `plans`, `plans --set <id>.monthlyFee=<amt>` |
@@ -364,7 +366,7 @@ Session Sources (Claude, Cursor, Copilot, Gemini CLI, Hermes, OpenCode, Crush)
              │
              ▼
       ┌─────────────────────────────────────┐
-      │ SQLite DB (V18)                     │  ~/.code-insights/data.db
+      │ SQLite DB (V19)                     │  ~/.code-insights/data.db
       │  ┌──────────┐  ┌──────────────────┐ │
       │  ┌──────────┐  ┌──────────────────┐ │
       │  │ Tables   │  │ Search Tables    │ │

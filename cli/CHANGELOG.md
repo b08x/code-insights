@@ -6,6 +6,10 @@ All notable changes to `@code-insights/cli` will be documented in this file.
 
 ### Added
 
+- **Asynchronous Batch Analysis (`code-insights batch` & `queue process --batch`)** — Added batch session analysis (`session` and `prompt_quality` passes) via `@mistralai/mistralai` and `@openrouter/sdk`:
+  - New `code-insights batch submit|status|collect|cancel` commands with `--provider`, `--model`, `--wait`, `--poll-interval`, `--unanalyzed`, `--project`, `--limit`, and graceful `SIGINT` handling.
+  - Added `--batch` (plus `--provider`, `--model`, `--wait`, `--poll-interval`, `--project`, `--limit`) to `code-insights queue process` and `batched` status tracking to `queue status`.
+  - Added Schema V19 (`batch_jobs`, `batch_items`, and `analysis_queue.batch_id`) so `claimNext()` and `resetStale()` never claim or reset in-flight batched sessions, with automatic per-batch chunking and oversized-session skipping.
 - **Decision Driver Attribution & Turn Grounding** — Extended session analysis prompt and SQLite persistence to extract `decided_by` (`'user' | 'agent' | 'collaborative'`), `intent`, and `branch_point` with turn citations (`User#N` vs `Assistant#N`) and transient `_reasoning` scratchpad.
 - **Formal Concept Analysis (FCA) Step Matrix** — Extracts 4–10 compact session episode steps across 10 canonical binary attributes (`LLM_Decide`, `User_Decide`, `Collab_Decide`, `Target_Config`, `Target_SrcCode`, `Target_Test`, `Target_Docs`, `State_Success`, `State_Error`, `State_Blocked`) with fuzzy canonicalization.
 - **Rails ActiveRecord & FCA Export Endpoints** — Added `GET /api/export/session/:id/rails` (`rails-v1` schema) and `GET /api/export/session/:id/fca` (formal context $G, M, I$ as JSON or CSV).
