@@ -26,6 +26,8 @@ import {
   type BatchRequestItem,
   type BatchResultItem,
 } from '../llm/batch/types.js';
+import { loadConfig } from '../utils/config.js';
+import type { BatchReasoningEffort } from '../types.js';
 import { calculateAnalysisCost } from './analysis-pricing.js';
 import {
   ANALYSIS_VERSION,
@@ -75,6 +77,9 @@ export interface PrepareBatchOptions {
   unanalyzed?: boolean;
   project?: string;
   limit?: number;
+  temperature?: number;
+  reasoningEffort?: BatchReasoningEffort;
+  maxTokens?: number;
   maxInputTokens?: number;
   maxRequestsPerBatch?: number;
   maxBytesPerBatch?: number;
@@ -290,7 +295,11 @@ function packSessionGroupsIntoBatches(
  * Batches are bounded by both request count and JSONL byte size.
  */
 export function prepareBatchRequests(options: PrepareBatchOptions): PrepareBatchResult {
-  const maxInputTokens = options.maxInputTokens ?? DEFAULT_MAX_INPUT_TOKENS;
+  const batchCfg = loadConfig()?.batch;
+  const maxInputTokens = options.maxInputTokens ?? batchCfg?.maxInputTokens ?? DEFAULT_MAX_INPUT_TOKENS;
+  const temperature = options.temperature ?? batchCfg?.temperature ?? 0.2;
+  const reasoningEffort = options.reasoningEffort ?? batchCfg?.reasoningEffort;
+  const maxTokens = options.maxTokens ?? batchCfg?.maxTokens;
   const maxRequestsPerBatch =
     options.maxRequestsPerBatch ?? DEFAULT_MAX_REQUESTS_PER_BATCH[options.provider];
   const maxBytesPerBatch = options.maxBytesPerBatch ?? DEFAULT_MAX_BYTES_PER_BATCH;
@@ -353,7 +362,9 @@ export function prepareBatchRequests(options: PrepareBatchOptions): PrepareBatch
           { role: 'system', content: SHARED_ANALYST_SYSTEM_PROMPT },
           { role: 'user', content: sessionBuilt.userPrompt },
         ],
-        temperature: 0.2,
+        temperature,
+        ...(maxTokens !== undefined ? { maxTokens } : {}),
+        ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
         responseFormat: { type: 'json_object' },
       });
       groupItems.push({
@@ -408,7 +419,9 @@ export function prepareBatchRequests(options: PrepareBatchOptions): PrepareBatch
             { role: 'system', content: SHARED_ANALYST_SYSTEM_PROMPT },
             { role: 'user', content: chunkBuilt.userPrompt },
           ],
-          temperature: 0.2,
+          temperature,
+          ...(maxTokens !== undefined ? { maxTokens } : {}),
+          ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
           responseFormat: { type: 'json_object' },
         });
         groupItems.push({
@@ -458,7 +471,9 @@ export function prepareBatchRequests(options: PrepareBatchOptions): PrepareBatch
             { role: 'system', content: SHARED_ANALYST_SYSTEM_PROMPT },
             { role: 'user', content: pqBuilt.userPrompt },
           ],
-          temperature: 0.2,
+          temperature,
+          ...(maxTokens !== undefined ? { maxTokens } : {}),
+          ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
           responseFormat: { type: 'json_object' },
         });
         groupItems.push({
@@ -708,6 +723,11 @@ async function submitReduceBatches(
 ): Promise<string[]> {
   if (sessionIds.length === 0) return [];
 
+  const batchCfg = loadConfig()?.batch;
+  const temperature = batchCfg?.temperature ?? 0.2;
+  const reasoningEffort = batchCfg?.reasoningEffort;
+  const maxTokens = batchCfg?.maxTokens;
+
   const allItems = getBatchItems(parentJob.id);
   const requests: BatchRequestItem[] = [];
   const metaItems: PreparedBatchItemMeta[] = [];
@@ -759,7 +779,9 @@ async function submitReduceBatches(
         { role: 'system', content: SHARED_ANALYST_SYSTEM_PROMPT },
         { role: 'user', content: reduceBuilt.userPrompt },
       ],
-      temperature: 0.2,
+      temperature,
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       responseFormat: { type: 'json_object' },
     });
     metaItems.push({

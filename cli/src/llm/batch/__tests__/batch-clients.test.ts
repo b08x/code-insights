@@ -1,6 +1,11 @@
 import { describe, it, expect, vi } from 'vitest';
 import { MistralBatchClient } from '../mistral-batch.js';
 import { OpenRouterBatchClient } from '../openrouter-batch.js';
+import {
+  fetchMistralBatchModels,
+  fetchOpenRouterBatchModels,
+  formatBatchModelLabel,
+} from '../models.js';
 import type { BatchRequestItem } from '../types.js';
 
 function makeStream(text: string): ReadableStream<Uint8Array> {
@@ -204,5 +209,145 @@ describe('OpenRouterBatchClient', () => {
 
     const cancelled = await client.cancel('or-batch-1');
     expect(cancelled.status).toBe('cancelled');
+  });
+
+  it('forwards reasoningEffort in OpenRouter and Mistral batch requests', async () => {
+    const createBatches = vi.fn().mockResolvedValue({ id: 'or-r', status: 'validating' });
+    const orClient = new OpenRouterBatchClient({
+      apiKey: 'or-key',
+      client: { batch: { createBatches } } as any,
+    });
+    await orClient.submit(
+      [{ ...sampleRequests[0], reasoningEffort: 'medium', temperature: 0.4 }],
+      { model: 'deepseek/deepseek-v4.1-flash:batch' }
+    );
+    expect(createBatches.mock.calls[0][0].batchSubmitBody.requests[0].body.reasoning).toEqual({
+      effort: 'medium',
+    });
+    expect(createBatches.mock.calls[0][0].batchSubmitBody.requests[0].body.temperature).toBe(0.4);
+
+    const upload = vi.fn().mockResolvedValue({ id: 'f-1' });
+    const create = vi.fn().mockResolvedValue({ id: 'm-r', status: 'QUEUED' });
+    const mistralClient = new MistralBatchClient({
+      apiKey: 'm-key',
+      client: { files: { upload }, batch: { jobs: { create } } } as any,
+    });
+    await mistralClient.submit(
+      [{ ...sampleRequests[0], reasoningEffort: 'high', temperature: 0.5 }],
+      { model: 'magistral-medium-latest' }
+    );
+    const jsonl = JSON.parse(new TextDecoder().decode(upload.mock.calls[0][0].file.content));
+    expect(jsonl.body.reasoning_effort).toBe('high');
+    expect(jsonl.body.temperature).toBe(0.5);
+  });
+});
+
+describe('fetchBatchModels', () => {
+  it('filters OpenRouter :batch models and extracts pricing, context, reasoning, and latency', async () => {
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        data: [
+          {
+            id: 'deepseek/deepseek-v4.1-flash:batch',
+            name: 'DeepSeek Batch',
+            context_length: 128000,
+            pricing: { prompt: '0.0000015', completion: '0.0000075' },
+            supported_parameters: ['temperature', 'reasoning_effort'],
+            reasoning: { supported_efforts: ['low', 'medium', 'high'], default_effort: 'medium' },
+            latency: 420,
+          },
+          { id: 'openai/gpt-4o', name: 'Non-batch model', supported_parameters: ['temperature'] },
+        ],
+      }),
+    }) as any;
+
+    const res = await fetchOpenRouterBatchModels('key', mockFetch);
+    expect(res.live).toBe(true);
+    expect(res.models).toEqual([
+      {
+        id: 'deepseek/deepseek-v4.1-flash:batch',
+        name: 'DeepSeek Batch',
+        supportsReasoning: true,
+        supportedEfforts: ['low', 'medium', 'high'],
+        defaultEffort: 'medium',
+        contextLength: 128000,
+        inputCostPer1M: 1.5,
+        outputCostPer1M: 7.5,
+        latencyMs: 420,
+      },
+    ]);
+    expect(formatBatchModelLabel(res.models[0])).toBe(
+      'deepseek/deepseek-v4.1-flash:batch [128k | $1.50/$7.50/1M | 420ms | reasoning]'
+    );
+  });
+
+  it('sorts OpenRouter :batch models from lowest prompt cost to highest with larger context first on ties', async () => {
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        data: [
+          {
+            id: 'expensive/model:batch',
+            context_length: 1000000,
+            pricing: { prompt: '0.000002', completion: '0.000008' },
+          },
+          {
+            id: 'cheap/small-ctx:batch',
+            context_length: 128000,
+            pricing: { prompt: '0.00000005', completion: '0.0000002' },
+          },
+          {
+            id: 'cheap/large-ctx:batch',
+            context_length: 1048576,
+            pricing: { prompt: '0.00000005', completion: '0.0000002' },
+          },
+          {
+            id: 'unpriced/model:batch',
+            context_length: 256000,
+          },
+        ],
+      }),
+    }) as any;
+
+    const res = await fetchOpenRouterBatchModels('key', mockFetch);
+    expect(res.models.map(m => m.id)).toEqual([
+      'cheap/large-ctx:batch',
+      'cheap/small-ctx:batch',
+      'expensive/model:batch',
+      'unpriced/model:batch',
+    ]);
+  });
+
+  it('filters non-chat/deprecated Mistral models and enriches pricing, context, and reasoning', async () => {
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        data: [
+          { id: 'mistral-embed', capabilities: { completion_chat: false } },
+          { id: 'mistral-old', deprecation: '2026-01-01', capabilities: { completion_chat: true } },
+          {
+            id: 'mistral-large-latest',
+            max_context_length: 128000,
+            default_model_temperature: 0.3,
+            capabilities: { completion_chat: true, reasoning: false },
+          },
+          {
+            id: 'magistral-medium-latest',
+            max_context_length: 128000,
+            capabilities: { completion_chat: true, reasoning: true },
+          },
+        ],
+      }),
+    }) as any;
+
+    const res = await fetchMistralBatchModels('m-key', mockFetch);
+    expect(res.live).toBe(true);
+    expect(res.models.map(m => m.id)).toEqual(['magistral-medium-latest', 'mistral-large-latest']);
+    expect(res.models[0].supportsReasoning).toBe(true);
+    expect(res.models[1].supportsReasoning).toBe(false);
+    expect(res.models[1].inputCostPer1M).toBe(2.0);
+    expect(res.models[1].outputCostPer1M).toBe(6.0);
+    expect(res.models[1].defaultTemperature).toBe(0.3);
   });
 });

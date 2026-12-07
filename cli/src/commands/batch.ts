@@ -1,5 +1,7 @@
 import chalk from 'chalk';
 import { Command } from 'commander';
+import inquirer from 'inquirer';
+import ora from 'ora';
 import {
   collectBatchResults,
   submitBatchJobs,
@@ -14,8 +16,18 @@ import {
   updateBatchJobStatus,
   type BatchJobRow,
 } from '../db/batch.js';
-import { createBatchClient, isTerminalBatchStatus, type BatchClient, type BatchProvider } from '../llm/batch/index.js';
+import {
+  createBatchClient,
+  fetchBatchModels,
+  fetchOpenRouterModelLatency,
+  formatBatchModelLabel,
+  isTerminalBatchStatus,
+  type BatchClient,
+  type BatchProvider,
+} from '../llm/batch/index.js';
 import { loadLLMConfig } from '../llm/client.js';
+import type { BatchConfig, BatchReasoningEffort } from '../types.js';
+import { loadConfig, saveConfig } from '../utils/config.js';
 
 const DEFAULT_BATCH_MODELS: Record<BatchProvider, string> = {
   mistral: 'mistral-small-latest',
@@ -30,8 +42,24 @@ export interface BatchSubmitOptions {
   unanalyzed?: boolean;
   project?: string;
   limit?: number;
+  temperature?: number;
+  reasoningEffort?: BatchReasoningEffort;
+  maxTokens?: number;
+  maxInputTokens?: number;
   quiet?: boolean;
   client?: BatchClient;
+}
+
+export interface BatchConfigOptions {
+  show?: boolean;
+  provider?: string;
+  model?: string;
+  temperature?: number;
+  reasoningEffort?: BatchReasoningEffort;
+  maxTokens?: number;
+  maxInputTokens?: number;
+  pollInterval?: number;
+  quiet?: boolean;
 }
 
 export interface BatchCollectOptions {
@@ -45,17 +73,23 @@ export function resolveBatchProviderAndModel(opts: { provider?: string; model?: 
   provider: BatchProvider;
   model: string;
 } {
+  const config = loadConfig();
+  const batchCfg = config?.batch;
   const llm = loadLLMConfig();
-  const rawProvider = opts.provider ?? (llm?.provider === 'mistral' || llm?.provider === 'openrouter' ? llm.provider : undefined);
+  const rawProvider =
+    opts.provider ??
+    batchCfg?.provider ??
+    (llm?.provider === 'mistral' || llm?.provider === 'openrouter' ? llm.provider : undefined);
 
   if (rawProvider !== 'mistral' && rawProvider !== 'openrouter') {
     throw new Error(
-      `Batch processing supports 'mistral' or 'openrouter'. Specify --provider mistral|openrouter.`
+      `Batch processing supports 'mistral' or 'openrouter'. Run \`code-insights batch config\` or pass --provider mistral|openrouter.`
     );
   }
 
   const model =
     opts.model ??
+    (batchCfg?.provider === rawProvider && batchCfg.model ? batchCfg.model : undefined) ??
     (llm?.provider === rawProvider && llm.model ? llm.model : DEFAULT_BATCH_MODELS[rawProvider]);
 
   return { provider: rawProvider, model };
@@ -188,13 +222,14 @@ async function waitAndCollectBatches(
 }
 
 export async function batchSubmitCommand(opts: BatchSubmitOptions = {}): Promise<SubmittedBatchSummary[]> {
-  const { quiet = false, wait = false, pollInterval = 15 } = opts;
+  const batchCfg = loadConfig()?.batch;
+  const { quiet = false, wait = false, pollInterval = batchCfg?.pollInterval ?? 15 } = opts;
   const log = quiet ? () => {} : console.log.bind(console);
 
   const { provider, model } = opts.client
     ? {
         provider: opts.client.provider,
-        model: opts.model ?? DEFAULT_BATCH_MODELS[opts.client.provider],
+        model: opts.model ?? (batchCfg?.provider === opts.client.provider ? batchCfg.model : undefined) ?? DEFAULT_BATCH_MODELS[opts.client.provider],
       }
     : resolveBatchProviderAndModel(opts);
 
@@ -206,6 +241,10 @@ export async function batchSubmitCommand(opts: BatchSubmitOptions = {}): Promise
     unanalyzed: opts.unanalyzed,
     project: opts.project,
     limit: opts.limit,
+    temperature: opts.temperature,
+    reasoningEffort: opts.reasoningEffort,
+    maxTokens: opts.maxTokens,
+    maxInputTokens: opts.maxInputTokens,
     log: msg => log(chalk.yellow(`[Code Insights] ${msg}`)),
   });
 
@@ -446,9 +485,295 @@ export async function batchCancelCommand(
   return { batchId, releasedSessions, remoteCancelled };
 }
 
+const REASONING_EFFORT_CHOICES: Array<{ name: string; value: BatchReasoningEffort | '' }> = [
+  { name: 'Default (provider unset)', value: '' },
+  { name: 'none', value: 'none' },
+  { name: 'minimal', value: 'minimal' },
+  { name: 'low', value: 'low' },
+  { name: 'medium', value: 'medium' },
+  { name: 'high', value: 'high' },
+  { name: 'xhigh', value: 'xhigh' },
+];
+
+export async function batchConfigCommand(opts: BatchConfigOptions = {}): Promise<BatchConfig | null> {
+  const existing = loadConfig();
+  const current = existing?.batch;
+
+  if (opts.show) {
+    if (opts.quiet) {
+      process.stdout.write(JSON.stringify({ batch: current ?? null }) + '\n');
+      return current ?? null;
+    }
+    if (!current) {
+      console.log(chalk.yellow('\n  No batch configuration saved yet. Run `code-insights batch config` to set it up.\n'));
+      return null;
+    }
+    console.log(chalk.cyan('\n  Batch Configuration\n'));
+    console.log(chalk.white(`  Provider:         ${current.provider}`));
+    console.log(chalk.white(`  Model:            ${current.model}`));
+    console.log(chalk.white(`  Temperature:      ${current.temperature ?? '0.2 (default)'}`));
+    console.log(chalk.white(`  Reasoning Effort: ${current.reasoningEffort ?? 'unset'}`));
+    if (current.maxTokens !== undefined) {
+      console.log(chalk.white(`  Max Output Tokens:${current.maxTokens}`));
+    }
+    if (current.maxInputTokens !== undefined) {
+      console.log(chalk.white(`  Max Input Tokens: ${current.maxInputTokens}`));
+    }
+    if (current.pollInterval !== undefined) {
+      console.log(chalk.white(`  Poll Interval:    ${current.pollInterval}s`));
+    }
+    console.log('');
+    return current;
+  }
+
+  const hasNonInteractiveFlags =
+    opts.provider !== undefined ||
+    opts.model !== undefined ||
+    opts.temperature !== undefined ||
+    opts.reasoningEffort !== undefined ||
+    opts.maxTokens !== undefined ||
+    opts.maxInputTokens !== undefined ||
+    opts.pollInterval !== undefined;
+
+  let nextConfig: BatchConfig;
+
+  if (hasNonInteractiveFlags) {
+    const provider = (opts.provider ?? current?.provider) as BatchProvider | undefined;
+    if (provider !== 'mistral' && provider !== 'openrouter') {
+      throw new Error(`Invalid or missing --provider. Use 'mistral' or 'openrouter'.`);
+    }
+    const model =
+      opts.model ??
+      (current?.provider === provider ? current.model : undefined) ??
+      DEFAULT_BATCH_MODELS[provider];
+
+    nextConfig = {
+      provider,
+      model,
+      ...(opts.temperature !== undefined
+        ? { temperature: opts.temperature }
+        : current?.temperature !== undefined
+          ? { temperature: current.temperature }
+          : {}),
+      ...(opts.reasoningEffort !== undefined
+        ? { reasoningEffort: opts.reasoningEffort }
+        : current?.reasoningEffort !== undefined
+          ? { reasoningEffort: current.reasoningEffort }
+          : {}),
+      ...(opts.maxTokens !== undefined
+        ? { maxTokens: opts.maxTokens }
+        : current?.maxTokens !== undefined
+          ? { maxTokens: current.maxTokens }
+          : {}),
+      ...(opts.maxInputTokens !== undefined
+        ? { maxInputTokens: opts.maxInputTokens }
+        : current?.maxInputTokens !== undefined
+          ? { maxInputTokens: current.maxInputTokens }
+          : {}),
+      ...(opts.pollInterval !== undefined
+        ? { pollInterval: opts.pollInterval }
+        : current?.pollInterval !== undefined
+          ? { pollInterval: current.pollInterval }
+          : {}),
+    };
+  } else {
+    const { provider } = await inquirer.prompt<{ provider: BatchProvider }>([
+      {
+        type: 'list',
+        name: 'provider',
+        message: 'Select batch provider:',
+        choices: [
+          { name: 'OpenRouter (90+ platform-billed :batch models)', value: 'openrouter' },
+          { name: 'Mistral (JSONL Batch API)', value: 'mistral' },
+        ],
+        default: current?.provider ?? 'openrouter',
+      },
+    ]);
+
+    const spinner = ora(`Fetching latest batch-capable models for ${provider}...`).start();
+    const { models, live } = await fetchBatchModels(provider);
+    if (live) {
+      spinner.succeed(`Loaded ${models.length} batch-capable model(s) from ${provider}`);
+    } else {
+      spinner.info(`Using curated ${provider} model list (${models.length} models)`);
+    }
+
+    const CUSTOM_VALUE = '__custom__';
+    const modelChoices = [
+      ...models.map(m => ({
+        name: formatBatchModelLabel(m),
+        value: m.id,
+      })),
+      { name: 'Enter custom model ID...', value: CUSTOM_VALUE },
+    ];
+
+    const { selectedModel } = await inquirer.prompt<{ selectedModel: string }>([
+      {
+        type: 'list',
+        name: 'selectedModel',
+        message: 'Select batch model:',
+        choices: modelChoices,
+        default: current?.provider === provider ? current.model : models[0]?.id,
+        pageSize: 15,
+      },
+    ]);
+
+    let model = selectedModel;
+    if (selectedModel === CUSTOM_VALUE) {
+      const { customModel } = await inquirer.prompt<{ customModel: string }>([
+        {
+          type: 'input',
+          name: 'customModel',
+          message: 'Enter model ID:',
+          default: current?.model ?? DEFAULT_BATCH_MODELS[provider],
+          validate: (v: string) => (v.trim().length > 0 ? true : 'Model ID is required'),
+        },
+      ]);
+      model = customModel.trim();
+    }
+
+    const modelMeta = models.find(m => m.id === model);
+    if (provider === 'openrouter' && modelMeta && modelMeta.latencyMs === undefined) {
+      const latencyMs = await fetchOpenRouterModelLatency(model);
+      if (latencyMs !== undefined) {
+        console.log(chalk.dim(`  Base endpoint median latency: ${latencyMs}ms`));
+      }
+    }
+
+    let reasoningEffort: BatchReasoningEffort | undefined = current?.reasoningEffort;
+    if (modelMeta?.supportsReasoning || selectedModel === CUSTOM_VALUE) {
+      const allowedEfforts = modelMeta?.supportedEfforts;
+      const effortChoices = allowedEfforts
+        ? REASONING_EFFORT_CHOICES.filter(
+            c => c.value === '' || allowedEfforts.includes(c.value)
+          )
+        : REASONING_EFFORT_CHOICES;
+
+      const { effort } = await inquirer.prompt<{ effort: BatchReasoningEffort | '' }>([
+        {
+          type: 'list',
+          name: 'effort',
+          message: 'Select reasoning effort:',
+          choices: effortChoices,
+          default: current?.reasoningEffort ?? modelMeta?.defaultEffort ?? '',
+        },
+      ]);
+      reasoningEffort = effort === '' ? undefined : effort;
+    }
+
+    const { tempStr, maxTokensStr, pollStr } = await inquirer.prompt<{
+      tempStr: string;
+      maxTokensStr: string;
+      pollStr: string;
+    }>([
+      {
+        type: 'input',
+        name: 'tempStr',
+        message: 'Temperature (0.0 - 2.0):',
+        default: String(current?.temperature ?? modelMeta?.defaultTemperature ?? 0.2),
+        validate: (v: string) => {
+          const n = Number(v);
+          return !Number.isNaN(n) && n >= 0 && n <= 2 ? true : 'Enter a number between 0.0 and 2.0';
+        },
+      },
+      {
+        type: 'input',
+        name: 'maxTokensStr',
+        message: 'Max output tokens per request (leave blank for provider default):',
+        default: current?.maxTokens !== undefined ? String(current.maxTokens) : '',
+        validate: (v: string) => {
+          if (v.trim() === '') return true;
+          const n = Number(v);
+          return Number.isInteger(n) && n > 0 ? true : 'Enter a positive integer or leave blank';
+        },
+      },
+      {
+        type: 'input',
+        name: 'pollStr',
+        message: 'Default --wait poll interval (seconds):',
+        default: String(current?.pollInterval ?? 15),
+        validate: (v: string) => {
+          const n = Number(v);
+          return Number.isInteger(n) && n >= 1 ? true : 'Enter a positive integer >= 1';
+        },
+      },
+    ]);
+
+    nextConfig = {
+      provider,
+      model,
+      temperature: Number(tempStr),
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+      ...(maxTokensStr.trim() !== '' ? { maxTokens: parseInt(maxTokensStr.trim(), 10) } : {}),
+      ...(current?.maxInputTokens !== undefined ? { maxInputTokens: current.maxInputTokens } : {}),
+      pollInterval: parseInt(pollStr.trim(), 10),
+    };
+  }
+
+  saveConfig({
+    sync: existing?.sync ?? { claudeDir: '~/.claude', excludeProjects: [] },
+    ...existing,
+    batch: nextConfig,
+  });
+
+  if (opts.quiet) {
+    process.stdout.write(JSON.stringify({ batch: nextConfig }) + '\n');
+  } else {
+    console.log(chalk.green('\n[Code Insights] Saved batch configuration to ~/.code-insights/config.json:'));
+    console.log(chalk.white(`  Provider:         ${nextConfig.provider}`));
+    console.log(chalk.white(`  Model:            ${nextConfig.model}`));
+    console.log(chalk.white(`  Temperature:      ${nextConfig.temperature ?? 0.2}`));
+    if (nextConfig.reasoningEffort) {
+      console.log(chalk.white(`  Reasoning Effort: ${nextConfig.reasoningEffort}`));
+    }
+    if (nextConfig.maxTokens !== undefined) {
+      console.log(chalk.white(`  Max Tokens:       ${nextConfig.maxTokens}`));
+    }
+    if (nextConfig.pollInterval !== undefined) {
+      console.log(chalk.white(`  Poll Interval:    ${nextConfig.pollInterval}s`));
+    }
+    console.log('');
+  }
+
+  return nextConfig;
+}
+
 export function buildBatchCommand(): Command {
   const batchCmd = new Command('batch')
     .description('Manage asynchronous batch analysis jobs (Mistral & OpenRouter)');
+
+  batchCmd
+    .command('config')
+    .description('Configure default batch provider, model, reasoning effort, and temperature')
+    .option('--show', 'Display current batch configuration')
+    .option('--provider <provider>', 'Batch provider (mistral | openrouter)')
+    .option('--model <id>', 'Default batch model ID')
+    .option('--temperature <n>', 'Sampling temperature (0.0 - 2.0)')
+    .option('--reasoning-effort <level>', 'Reasoning effort (none | minimal | low | medium | high | xhigh)')
+    .option('--max-tokens <n>', 'Max output tokens per batch request')
+    .option('--max-input-tokens <n>', 'Max input tokens before Map-Reduce chunking')
+    .option('--poll-interval <seconds>', 'Default --wait polling interval in seconds')
+    .option('-q, --quiet', 'Machine-readable JSON output')
+    .action(async (opts) => {
+      try {
+        await batchConfigCommand({
+          show: opts.show,
+          provider: opts.provider,
+          model: opts.model,
+          temperature: opts.temperature !== undefined ? Number(opts.temperature) : undefined,
+          reasoningEffort: opts.reasoningEffort,
+          maxTokens: opts.maxTokens !== undefined ? parseInt(opts.maxTokens, 10) : undefined,
+          maxInputTokens: opts.maxInputTokens !== undefined ? parseInt(opts.maxInputTokens, 10) : undefined,
+          pollInterval: opts.pollInterval !== undefined ? parseInt(opts.pollInterval, 10) : undefined,
+          quiet: opts.quiet,
+        });
+      } catch (err) {
+        if (!opts.quiet) {
+          console.error(chalk.red(`[Code Insights] Batch config failed: ${err instanceof Error ? err.message : String(err)}`));
+        }
+        process.exit(1);
+      }
+    });
 
   batchCmd
     .command('submit')
@@ -456,10 +781,14 @@ export function buildBatchCommand(): Command {
     .option('--provider <provider>', 'Batch provider (mistral | openrouter)')
     .option('--model <id>', 'Model ID to use for batch inference')
     .option('--wait', 'Poll until batch completes and collect results')
-    .option('--poll-interval <seconds>', 'Polling interval in seconds when --wait is set', '15')
+    .option('--poll-interval <seconds>', 'Polling interval in seconds when --wait is set')
     .option('--unanalyzed', 'Select unanalyzed sessions instead of pending analysis_queue items')
     .option('--project <name>', 'Filter sessions by project name')
     .option('--limit <n>', 'Maximum number of sessions to include')
+    .option('--temperature <n>', 'Override sampling temperature (0.0 - 2.0)')
+    .option('--reasoning-effort <level>', 'Override reasoning effort (none | minimal | low | medium | high | xhigh)')
+    .option('--max-tokens <n>', 'Override max output tokens per request')
+    .option('--max-input-tokens <n>', 'Override max input tokens before Map-Reduce chunking')
     .option('-q, --quiet', 'Machine-readable JSON output')
     .action(async (opts) => {
       try {
@@ -467,10 +796,14 @@ export function buildBatchCommand(): Command {
           provider: opts.provider,
           model: opts.model,
           wait: opts.wait,
-          pollInterval: parseInt(opts.pollInterval, 10),
+          pollInterval: opts.pollInterval !== undefined ? parseInt(opts.pollInterval, 10) : undefined,
           unanalyzed: opts.unanalyzed,
           project: opts.project,
           limit: opts.limit ? parseInt(opts.limit, 10) : undefined,
+          temperature: opts.temperature !== undefined ? Number(opts.temperature) : undefined,
+          reasoningEffort: opts.reasoningEffort,
+          maxTokens: opts.maxTokens !== undefined ? parseInt(opts.maxTokens, 10) : undefined,
+          maxInputTokens: opts.maxInputTokens !== undefined ? parseInt(opts.maxInputTokens, 10) : undefined,
           quiet: opts.quiet,
         });
       } catch (err) {

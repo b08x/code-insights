@@ -1,3 +1,5 @@
+import type { BatchReasoningEffort } from '../../types.js';
+
 export type BatchProvider = 'mistral' | 'openrouter';
 
 export interface BatchMessage {
@@ -11,6 +13,7 @@ export interface BatchRequestItem {
   messages: BatchMessage[];
   temperature?: number;
   maxTokens?: number;
+  reasoningEffort?: BatchReasoningEffort;
   responseFormat?: { type: 'json_object' };
 }
 

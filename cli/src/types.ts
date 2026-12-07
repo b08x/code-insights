@@ -425,12 +425,25 @@ export interface SqlRunnerSetting {
   variant?: string;
 }
 
+export type BatchReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+
+export interface BatchConfig {
+  provider: 'mistral' | 'openrouter';
+  model: string;
+  temperature?: number;
+  reasoningEffort?: BatchReasoningEffort;
+  maxTokens?: number;
+  maxInputTokens?: number;
+  pollInterval?: number;
+}
+
 export interface ClaudeInsightConfig {
   sync: {
     claudeDir: string;
     excludeProjects: string[];
   };
   plans?: Record<string, PricingPlan>;
+  batch?: BatchConfig;
   dashboard?: {
     port?: number;
     llm?: LLMProviderConfig; // used for background analysis

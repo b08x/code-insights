@@ -347,6 +347,10 @@ code-insights queue prune --days 14
 Run asynchronous batch session analysis (`session` and `prompt_quality` passes) via **Mistral** (`MISTRAL_API_KEY`) or **OpenRouter** (`OPENROUTER_API_KEY`):
 
 ```bash
+# Interactive setup: select provider, live batch-capable model, reasoning effort, and temperature
+code-insights batch config
+code-insights batch config --show
+
 # Submit pending queue items as a batch job (async)
 code-insights batch submit --provider mistral
 
@@ -366,8 +370,10 @@ code-insights batch cancel <batch_id>
 ```
 
 **Batch Options & Behavior:**
-- `--provider <mistral|openrouter>` — Batch provider (defaults to `dashboard.llm.provider` if configured as `mistral` or `openrouter`)
-- `--model <id>` — Model ID (defaults to configured model for that provider, or `mistral-small-latest` / `openai/gpt-4o-mini`)
+- `batch config` — Interactive wizard (or `--provider`, `--model`, `--reasoning-effort`, `--temperature`, `--max-tokens`, `--max-input-tokens`, `--poll-interval`, `--show`) that fetches live batch-capable models and persists defaults under `batch` in `~/.code-insights/config.json`.
+- `--provider <mistral|openrouter>` — Batch provider (defaults to `config.batch.provider`, then `dashboard.llm.provider`)
+- `--model <id>` — Model ID (defaults to `config.batch.model`, then `dashboard.llm.model`, or `mistral-small-latest` / `openai/gpt-4o-mini`)
+- `--temperature <n>` / `--reasoning-effort <level>` / `--max-tokens <n>` — Override configured batch sampling/reasoning parameters per run
 - `--wait` / `--poll-interval <seconds>` — Poll until completion (default 15s). Pressing `Ctrl+C` (`SIGINT`) stops polling without cancelling the remote job so you can resume with `code-insights batch collect <batch_id>`
 - `--unanalyzed`, `--project <name>`, `--limit <n>`, `-q/--quiet` — Filter target sessions or emit JSON output
 - **Oversized & Chunked Batches:** Sessions exceeding the single-call input token budget (80,000 tokens) are skipped and left `pending` in `analysis_queue`; requests exceeding provider per-batch limits (`10000` Mistral, `5000` OpenRouter) are automatically split into multiple tracked batch jobs.

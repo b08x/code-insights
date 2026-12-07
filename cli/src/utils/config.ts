@@ -75,6 +75,9 @@ export function saveConfig(config: ClaudeInsightConfig): void {
   if (config.plans !== undefined) {
     clean.plans = config.plans;
   }
+  if (config.batch !== undefined) {
+    clean.batch = { ...config.batch };
+  }
   if (config.telemetry !== undefined) {
     clean.telemetry = config.telemetry;
   }

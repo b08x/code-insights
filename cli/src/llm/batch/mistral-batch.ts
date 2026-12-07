@@ -129,6 +129,9 @@ export class MistralBatchClient implements BatchClient {
             messages: req.messages,
             ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
             ...(req.maxTokens !== undefined ? { max_tokens: req.maxTokens } : {}),
+            ...(req.reasoningEffort && req.reasoningEffort !== 'none'
+              ? { reasoning_effort: req.reasoningEffort }
+              : {}),
             ...(req.responseFormat ? { response_format: req.responseFormat } : {}),
           },
         })

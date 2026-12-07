@@ -3,20 +3,26 @@ import Database from 'better-sqlite3';
 import { runMigrations } from '../../db/migrate.js';
 
 let testDb: Database.Database;
+let mockSavedConfig: Record<string, any> = {};
 
 vi.mock('../../db/client.js', () => ({
   getDb: () => testDb,
 }));
 
 vi.mock('../../utils/config.js', () => ({
-  loadConfig: () => ({}),
+  loadConfig: () => mockSavedConfig,
+  saveConfig: (cfg: Record<string, any>) => {
+    mockSavedConfig = cfg;
+  },
 }));
 
 import {
+  batchConfigCommand,
   batchSubmitCommand,
   batchStatusCommand,
   batchCollectCommand,
   batchCancelCommand,
+  resolveBatchProviderAndModel,
 } from '../batch.js';
 import { queueProcessCommand } from '../queue.js';
 import { getBatchJob } from '../../db/batch.js';
@@ -54,6 +60,7 @@ const VALID_PQ_JSON = JSON.stringify({
 
 describe('CLI batch commands', () => {
   beforeEach(() => {
+    mockSavedConfig = {};
     testDb = new Database(':memory:');
     testDb.pragma('foreign_keys = ON');
     runMigrations(testDb);
@@ -273,5 +280,34 @@ describe('CLI batch commands', () => {
     expect(batches).toHaveLength(1);
     expect(statusCalls).toBe(2);
     expect(getQueueStatus().completed).toBe(1);
+  });
+
+  it('batchConfigCommand saves tunable batch parameters and resolveBatchProviderAndModel reads them', async () => {
+    const saved = await batchConfigCommand({
+      provider: 'openrouter',
+      model: 'deepseek/deepseek-v4.1-flash:batch',
+      temperature: 0.35,
+      reasoningEffort: 'medium',
+      maxTokens: 4096,
+      pollInterval: 20,
+      quiet: true,
+    });
+
+    expect(saved).toEqual({
+      provider: 'openrouter',
+      model: 'deepseek/deepseek-v4.1-flash:batch',
+      temperature: 0.35,
+      reasoningEffort: 'medium',
+      maxTokens: 4096,
+      pollInterval: 20,
+    });
+
+    expect(resolveBatchProviderAndModel({})).toEqual({
+      provider: 'openrouter',
+      model: 'deepseek/deepseek-v4.1-flash:batch',
+    });
+
+    const shown = await batchConfigCommand({ show: true, quiet: true });
+    expect(shown).toEqual(saved);
   });
 });

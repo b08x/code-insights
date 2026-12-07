@@ -4,6 +4,7 @@ import { OpenRouterBatchClient } from './openrouter-batch.js';
 import type { BatchClient, BatchProvider } from './types.js';
 
 export * from './types.js';
+export * from './models.js';
 export { MistralBatchClient } from './mistral-batch.js';
 export { OpenRouterBatchClient } from './openrouter-batch.js';
 

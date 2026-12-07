@@ -130,6 +130,9 @@ export class OpenRouterBatchClient implements BatchClient {
             messages: req.messages,
             ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
             ...(req.maxTokens !== undefined ? { max_tokens: req.maxTokens } : {}),
+            ...(req.reasoningEffort !== undefined
+              ? { reasoning: { effort: req.reasoningEffort } }
+              : {}),
             ...(req.responseFormat ? { response_format: req.responseFormat } : {}),
           },
         })),
