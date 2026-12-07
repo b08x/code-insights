@@ -30,6 +30,7 @@ const ALLOWED: Record<string, string> = {
   'cli/src/optimization/targets.ts': 'target registry describes each target\'s builder and parser (references only, never calls)',
   // The optimization adapter (plan step 21) is the only other sanctioned consumer.
   'cli/src/optimization/adapter.ts': 'optimization adapter evaluates through the same path',
+  'cli/src/analysis/batch-runner.ts': 'async batch runner builds and parses single-call session and prompt_quality payloads using the shared SFL prompt builders and parsers',
 };
 
 function sourceFiles(dir: string, out: string[] = []): string[] {

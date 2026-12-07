@@ -469,3 +469,63 @@ Create a custom kebab-case category ONLY if the behavior strictly diverges from 
 
 Respond with valid JSON only, wrapped in <json>...</json> tags.`;
 }
+
+
+/**
+ * Build the Phase 2 (Reduce) synthesis prompt for oversized sessions.
+ * Combines ordered child-chunk JSON extractions with global session metadata
+ * and rage-loop signals to produce a coherent whole-session summary, facets,
+ * consolidated decisions/learnings, and 4-10 macro-episode step_matrix rows.
+ */
+export function buildSessionReduceInstructions(
+  projectName: string,
+  sessionSummary: string | null,
+  chunkExtractionsJson: string,
+  meta?: SessionMetadata,
+  loopSignal?: RageLoopSignal,
+): string {
+  const loopInfo = loopSignal?.detected
+    ? `  <detected_signals>
+    <rage_loop>
+      <reasoning>${loopSignal.reasoning}</reasoning>
+      <turn_range>${loopSignal.turnRange?.join(' to ')}</turn_range>
+      <guidance>Verify if these turns exhibit zero semantic progress despite the static context. If so, classify as a high-severity rage-loop in friction_and_bugs and facets.</guidance>
+    </rage_loop>
+  </detected_signals>\n`
+    : '';
+
+  return `<task>
+You are performing the Phase 2 (Reduce) synthesis of an oversized AI coding session that was analyzed in sequential chunks.
+Using the ordered child-chunk extractions below (and the head+tail transcript excerpt), synthesize a SINGLE coherent whole-session analysis:
+1. A methodological narrative summary (title, content, bullets) spanning the entire session arc from initial problem to final resolution.
+2. Top decisions (max 5) and learnings (max 8) deduplicated across chunks, preserving original User#N / Assistant#N turn citations.
+3. Consolidated friction_and_bugs (including any global rage-loop if detected).
+4. Holistic session-wide facets (outcome_satisfaction, workflow_pattern, had_course_correction, iteration_count, friction_points, effective_patterns).
+5. A consolidated step_matrix of 4-10 macro-episode steps spanning the entire session.
+</task>
+
+<context>
+  <project_name>${projectName}</project_name>
+  ${sessionSummary ? `<session_summary>${sessionSummary}</session_summary>` : ''}
+  ${meta ? `<session_meta>${JSON.stringify(meta)}</session_meta>` : ''}
+${loopInfo}</context>
+
+<chunk_extractions>
+${chunkExtractionsJson}
+</chunk_extractions>
+
+<rules>
+- Synthesize across ALL chunks; do NOT just copy Chunk 0's summary.
+- Preserve exact User#N / Assistant#N turn citations from the chunk extractions.
+- Consolidate step_matrix into 4-10 high-level episodes representing the full session progression.
+- Output valid JSON strictly adhering to the session-analysis schema wrapped in <json>...</json> tags.
+</rules>
+
+<category_enforcement>
+Friction MUST use: ${CANONICAL_FRICTION_CATEGORIES.join(', ')}
+Patterns MUST use: ${CANONICAL_PATTERN_CATEGORIES.join(', ')}
+Create a custom kebab-case category ONLY if the behavior strictly diverges from canonical bounds.
+</category_enforcement>
+
+Respond with valid JSON only, wrapped in <json>...</json> tags.`;
+}

@@ -1,0 +1,357 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import Database from 'better-sqlite3';
+import { runMigrations } from '../../db/migrate.js';
+
+let testDb: Database.Database;
+
+vi.mock('../../db/client.js', () => ({
+  getDb: () => testDb,
+}));
+
+vi.mock('../../utils/config.js', () => ({
+  loadConfig: () => ({}),
+}));
+
+import { prepareBatchRequests, submitBatchJobs, collectBatchResults } from '../batch-runner.js';
+import { getBatchItems, getBatchJob, listBatchJobs } from '../../db/batch.js';
+import { enqueue } from '../../db/queue.js';
+import type { BatchClient } from '../../llm/batch/types.js';
+
+function seedSession(
+  db: Database.Database,
+  sessionId: string,
+  messages: Array<{ id: string; type: 'user' | 'assistant'; content: string }>
+) {
+  db.exec(`
+    INSERT OR IGNORE INTO projects (id, name, path, last_activity)
+    VALUES ('p1', 'test-project', '/tmp/test', datetime('now'));
+
+    INSERT OR IGNORE INTO sessions (id, project_id, project_name, project_path, started_at, ended_at, message_count)
+    VALUES ('${sessionId}', 'p1', 'test-project', '/tmp/test', datetime('now'), datetime('now'), ${messages.length});
+  `);
+
+  const stmt = db.prepare(
+    `INSERT INTO messages (id, session_id, type, content, timestamp) VALUES (?, ?, ?, ?, ?)`
+  );
+  messages.forEach((m, idx) => {
+    stmt.run(m.id, sessionId, m.type, m.content, `2026-12-07T10:0${idx}:00Z`);
+  });
+}
+
+const VALID_SESSION_JSON = JSON.stringify({
+  summary: {
+    title: 'Batch Analyzed Session',
+    content: 'Structured summary of the session methodology.',
+    bullets: ['Milestone 1'],
+  },
+  decisions: [],
+  learnings: [],
+  friction_and_bugs: [],
+  facets: {
+    outcome_satisfaction: 'high',
+    workflow_pattern: 'iterative',
+    had_course_correction: false,
+    iteration_count: 1,
+    friction_points: [],
+    effective_patterns: [],
+  },
+});
+
+const VALID_PQ_JSON = JSON.stringify({
+  efficiency_score: 78,
+  message_overhead: 'low',
+  findings: [],
+  takeaways: [],
+});
+
+describe('batch-runner', () => {
+  beforeEach(() => {
+    testDb = new Database(':memory:');
+    testDb.pragma('foreign_keys = ON');
+    runMigrations(testDb);
+  });
+
+  afterEach(() => {
+    testDb.close();
+  });
+
+  it('chunks oversized sessions into Map session_chunk requests and head+tail prompt_quality', () => {
+    seedSession(testDb, 's-big', [
+      { id: 'm1', type: 'user', content: 'x'.repeat(12000) },
+      { id: 'm2', type: 'assistant', content: 'y'.repeat(12000) },
+      { id: 'm3', type: 'user', content: 'z'.repeat(12000) },
+    ]);
+    enqueue('s-big');
+
+    const logs: string[] = [];
+    const prepared = prepareBatchRequests({
+      provider: 'mistral',
+      model: 'mistral-small-latest',
+      maxInputTokens: 6000,
+      log: m => logs.push(m),
+    });
+
+    expect(prepared.skippedOversized).toEqual([]);
+    expect(logs.some(l => l.includes('Chunking oversized session s-big'))).toBe(true);
+    expect(prepared.chunks).toHaveLength(1);
+    expect(prepared.chunks[0].phase).toBe('map');
+    const customIds = prepared.chunks[0].requests.map(r => r.customId);
+    expect(customIds.some(id => id.startsWith('s-big__session_chunk_0'))).toBe(true);
+    expect(customIds.some(id => id.startsWith('s-big__session_chunk_1'))).toBe(true);
+    expect(customIds).toContain('s-big__prompt_quality');
+    for (const id of customIds) {
+      expect(id).toMatch(/^[a-z0-9_-]+$/);
+    }
+  });
+
+  it('splits batches when exceeding maxBytesPerBatch', async () => {
+    seedSession(testDb, 's1', [
+      { id: 'm1', type: 'user', content: 'Prompt 1' },
+      { id: 'm2', type: 'assistant', content: 'Reply 1' },
+    ]);
+    seedSession(testDb, 's2', [
+      { id: 'm3', type: 'user', content: 'Prompt 2' },
+      { id: 'm4', type: 'assistant', content: 'Reply 2' },
+    ]);
+    enqueue('s1');
+    enqueue('s2');
+
+    const prepared = prepareBatchRequests({
+      provider: 'mistral',
+      model: 'mistral-small-latest',
+      maxRequestsPerBatch: 100,
+      maxBytesPerBatch: 15000,
+    });
+
+    expect(prepared.chunks.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('runs full two-phase Map-Reduce for oversized sessions and persists synthesized output', async () => {
+    seedSession(testDb, 's-big', [
+      { id: 'm1', type: 'user', content: 'x'.repeat(12000) },
+      { id: 'm2', type: 'assistant', content: 'y'.repeat(12000) },
+      { id: 'm3', type: 'user', content: 'z'.repeat(12000) },
+    ]);
+    enqueue('s-big');
+
+    const REDUCE_JSON = JSON.stringify({
+      summary: {
+        title: 'Synthesized Whole-Session Title',
+        content: 'Full arc narrative from start to finish.',
+        bullets: ['Arc 1', 'Arc 2'],
+      },
+      decisions: [],
+      learnings: [],
+      friction_and_bugs: [],
+      facets: {
+        outcome_satisfaction: 'high',
+        workflow_pattern: 'iterative',
+        had_course_correction: true,
+        iteration_count: 2,
+        friction_points: [],
+        effective_patterns: [],
+      },
+      step_matrix: [
+        {
+          step: 'Diagnose and fix issue',
+          turn_ref: 'User#1',
+          driver: 'Collab_Decide',
+          target: 'Target_SrcCode',
+          state: 'State_Success',
+          has_course_correction: true,
+          ran_tests: true,
+          used_tools: true,
+        },
+      ],
+    });
+
+    let submitCall = 0;
+    const mockClient: BatchClient = {
+      provider: 'mistral',
+      maxRequestsPerBatch: 100,
+      submit: vi.fn().mockImplementation(async () => {
+        submitCall++;
+        return { remoteJobId: `remote-${submitCall}`, status: 'pending' as const };
+      }),
+      getStatus: vi.fn().mockImplementation(async (remoteId: string) => ({
+        remoteJobId: remoteId,
+        status: 'completed' as const,
+        totalRequests: remoteId === 'remote-1' ? 4 : 1,
+        completedRequests: remoteId === 'remote-1' ? 4 : 1,
+        failedRequests: 0,
+      })),
+      getResults: vi.fn().mockImplementation(async (remoteId: string) => {
+        if (remoteId === 'remote-1') {
+          const mapItems = getBatchItems(listBatchJobs()[0].id);
+          return mapItems.map(it => ({
+            customId: it.custom_id,
+            content: it.pass === 'prompt_quality' ? VALID_PQ_JSON : VALID_SESSION_JSON,
+            inputTokens: 100,
+            outputTokens: 50,
+            error: null,
+          }));
+        }
+        return [
+          {
+            customId: 's-big__session_reduce',
+            content: REDUCE_JSON,
+            inputTokens: 150,
+            outputTokens: 75,
+            error: null,
+          },
+        ];
+      }),
+      cancel: vi.fn(),
+    };
+
+    const submitted = await submitBatchJobs(mockClient, {
+      model: 'mistral-small-latest',
+      maxInputTokens: 6000,
+    });
+    expect(submitted.batches).toHaveLength(1);
+    expect(submitted.batches[0].phase).toBe('map');
+
+    const mapCollect = await collectBatchResults(submitted.batches[0].batchId, mockClient);
+    expect(mapCollect.collected).toBe(true);
+    expect(mapCollect.reduceBatchIds).toHaveLength(1);
+    expect(mapCollect.completedSessions).toEqual([]);
+
+    // Queue remains batched until Reduce finishes
+    const midQueue = testDb
+      .prepare("SELECT status, batch_id FROM analysis_queue WHERE session_id = 's-big'")
+      .get() as { status: string; batch_id: string | null };
+    expect(midQueue.status).toBe('batched');
+    expect(midQueue.batch_id).toBe(mapCollect.reduceBatchIds[0]);
+
+    const reduceCollect = await collectBatchResults(mapCollect.reduceBatchIds[0], mockClient);
+    expect(reduceCollect.collected).toBe(true);
+    expect(reduceCollect.phase).toBe('reduce');
+    expect(reduceCollect.completedSessions).toEqual(['s-big']);
+
+    const finalQueue = testDb
+      .prepare("SELECT status, batch_id FROM analysis_queue WHERE session_id = 's-big'")
+      .get() as { status: string; batch_id: string | null };
+    expect(finalQueue.status).toBe('completed');
+    expect(finalQueue.batch_id).toBeNull();
+
+    const titleRow = testDb
+      .prepare("SELECT generated_title FROM sessions WHERE id = 's-big'")
+      .get() as { generated_title: string | null };
+    expect(titleRow.generated_title).toBe('Synthesized Whole-Session Title');
+  });
+
+  it('splits requests into multiple batch_jobs when exceeding maxRequestsPerBatch', async () => {
+    seedSession(testDb, 's1', [
+      { id: 'm1', type: 'user', content: 'Prompt 1' },
+      { id: 'm2', type: 'assistant', content: 'Reply 1' },
+      { id: 'm3', type: 'user', content: 'Prompt 2' },
+    ]);
+    seedSession(testDb, 's2', [
+      { id: 'm4', type: 'user', content: 'Prompt 1' },
+      { id: 'm5', type: 'assistant', content: 'Reply 1' },
+      { id: 'm6', type: 'user', content: 'Prompt 2' },
+    ]);
+    enqueue('s1');
+    enqueue('s2');
+
+    let submitCount = 0;
+    const mockClient: BatchClient = {
+      provider: 'mistral',
+      maxRequestsPerBatch: 2,
+      submit: vi.fn().mockImplementation(async () => {
+        submitCount++;
+        return { remoteJobId: `remote-${submitCount}`, status: 'pending' as const };
+      }),
+      getStatus: vi.fn(),
+      getResults: vi.fn(),
+      cancel: vi.fn(),
+    };
+
+    const result = await submitBatchJobs(mockClient, {
+      model: 'mistral-small-latest',
+    });
+
+    expect(result.batches).toHaveLength(2);
+    expect(listBatchJobs()).toHaveLength(2);
+    expect(mockClient.submit).toHaveBeenCalledTimes(2);
+  });
+
+  it('collects results, persists insights/usage, marks complete or returns partial failures to pending', async () => {
+    seedSession(testDb, 's-ok', [
+      { id: 'm1', type: 'user', content: 'Prompt 1' },
+      { id: 'm2', type: 'assistant', content: 'Reply 1' },
+      { id: 'm3', type: 'user', content: 'Prompt 2' },
+    ]);
+    seedSession(testDb, 's-partial', [
+      { id: 'm4', type: 'user', content: 'Prompt 1' },
+      { id: 'm5', type: 'assistant', content: 'Reply 1' },
+      { id: 'm6', type: 'user', content: 'Prompt 2' },
+    ]);
+    enqueue('s-ok');
+    enqueue('s-partial');
+
+    const mockClient: BatchClient = {
+      provider: 'openrouter',
+      maxRequestsPerBatch: 50,
+      submit: vi.fn().mockResolvedValue({ remoteJobId: 'or-1', status: 'validating' }),
+      getStatus: vi.fn().mockResolvedValue({
+        remoteJobId: 'or-1',
+        status: 'completed',
+        totalRequests: 4,
+        completedRequests: 3,
+        failedRequests: 1,
+        actualCostUsd: 0.0055,
+      }),
+      getResults: vi.fn().mockResolvedValue([
+        { customId: 's-ok__session', content: VALID_SESSION_JSON, inputTokens: 100, outputTokens: 50, error: null },
+        { customId: 's-ok__prompt_quality', content: VALID_PQ_JSON, inputTokens: 90, outputTokens: 40, error: null },
+        { customId: 's-partial__session', content: VALID_SESSION_JSON, inputTokens: 100, outputTokens: 50, error: null },
+        { customId: 's-partial__prompt_quality', content: null, inputTokens: 0, outputTokens: 0, error: 'Model timeout' },
+      ]),
+      cancel: vi.fn(),
+    };
+
+    const submitted = await submitBatchJobs(mockClient, {
+      model: 'openai/gpt-4o-mini',
+    });
+    const batchId = submitted.batches[0].batchId;
+
+    const collected = await collectBatchResults(batchId, mockClient);
+    expect(collected.collected).toBe(true);
+    expect(collected.completedSessions).toEqual(['s-ok']);
+    expect(collected.failedSessions).toEqual(['s-partial']);
+    expect(collected.actualCostUsd).toBeCloseTo(0.0055);
+
+    const job = getBatchJob(batchId)!;
+    expect(job.status).toBe('completed');
+    expect(job.actual_cost_usd).toBeCloseTo(0.0055);
+    expect(job.completed_requests).toBe(3);
+    expect(job.failed_requests).toBe(1);
+
+    const okQueue = testDb
+      .prepare("SELECT status, batch_id FROM analysis_queue WHERE session_id = 's-ok'")
+      .get() as { status: string; batch_id: string | null };
+    expect(okQueue.status).toBe('completed');
+    expect(okQueue.batch_id).toBeNull();
+
+    const partialQueue = testDb
+      .prepare("SELECT status, batch_id, attempt_count FROM analysis_queue WHERE session_id = 's-partial'")
+      .get() as { status: string; batch_id: string | null; attempt_count: number };
+    expect(partialQueue.status).toBe('pending');
+    expect(partialQueue.batch_id).toBeNull();
+    expect(partialQueue.attempt_count).toBe(1);
+
+    const sOkTitle = testDb
+      .prepare("SELECT generated_title FROM sessions WHERE id = 's-ok'")
+      .get() as { generated_title: string | null };
+    expect(sOkTitle.generated_title).toBe('Batch Analyzed Session');
+
+    const usageRows = testDb
+      .prepare("SELECT * FROM analysis_usage WHERE session_id = 's-ok'")
+      .all();
+    expect(usageRows).toHaveLength(2);
+
+    const items = getBatchItems(batchId);
+    expect(items.find(i => i.custom_id === 's-partial__prompt_quality')?.status).toBe('failed');
+  });
+});

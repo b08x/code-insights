@@ -14,6 +14,7 @@ import chalk from 'chalk';
 import { Command } from 'commander';
 import { getQueueStatus, resetFailed, pruneCompleted } from '../db/queue.js';
 import { processQueue } from '../analysis/queue-worker.js';
+import { batchSubmitCommand } from './batch.js';
 
 // ── queue status ──────────────────────────────────────────────────────────────
 
@@ -25,6 +26,7 @@ export async function queueStatusCommand(opts: { quiet?: boolean } = {}): Promis
     process.stdout.write(JSON.stringify({
       pending: status.pending,
       processing: status.processing,
+      batched: status.batched,
       completed: status.completed,
       failed: status.failed,
     }) + '\n');
@@ -34,6 +36,9 @@ export async function queueStatusCommand(opts: { quiet?: boolean } = {}): Promis
   console.log(chalk.cyan('\n  Analysis Queue Status\n'));
   console.log(chalk.white(`  Pending:    ${status.pending}`));
   console.log(chalk.white(`  Processing: ${status.processing}`));
+  if (status.batched > 0) {
+    console.log(chalk.white(`  Batched:    ${status.batched}`));
+  }
   console.log(chalk.white(`  Completed:  ${status.completed}`));
   if (status.failed > 0) {
     console.log(chalk.red(`  Failed:     ${status.failed}`));
@@ -59,9 +64,43 @@ export async function queueStatusCommand(opts: { quiet?: boolean } = {}): Promis
 
 // ── queue process ─────────────────────────────────────────────────────────────
 
-export async function queueProcessCommand(opts: { quiet?: boolean; codex?: boolean; claude?: boolean; antigravity?: boolean; vibe?: boolean; opencode?: boolean } = {}): Promise<void> {
+export async function queueProcessCommand(opts: {
+  quiet?: boolean;
+  codex?: boolean;
+  claude?: boolean;
+  antigravity?: boolean;
+  vibe?: boolean;
+  opencode?: boolean;
+  batch?: boolean;
+  provider?: string;
+  model?: string;
+  wait?: boolean;
+  pollInterval?: number;
+  project?: string;
+  limit?: number;
+} = {}): Promise<void> {
   const { quiet = false, codex = false, claude = false, antigravity = false, vibe = false, opencode = false } = opts;
   const log = quiet ? () => {} : console.log.bind(console);
+
+  if (opts.batch) {
+    try {
+      await batchSubmitCommand({
+        provider: opts.provider,
+        model: opts.model,
+        wait: opts.wait,
+        pollInterval: opts.pollInterval,
+        project: opts.project,
+        limit: opts.limit,
+        quiet,
+      });
+    } catch (error) {
+      if (!quiet) {
+        console.error(chalk.red(`[Code Insights] Batch queue processing failed: ${error instanceof Error ? error.message : String(error)}`));
+      }
+      process.exit(1);
+    }
+    return;
+  }
 
   try {
     const count = await processQueue({ quiet, useCodex: codex, useClaude: claude, useAntigravity: antigravity, useVibe: vibe, useOpencode: opencode });
@@ -136,7 +175,28 @@ export function buildQueueCommand(): Command {
     .option('--antigravity', 'Use antigravity -p for processing')
     .option('--vibe', 'Use vibe for processing')
     .option('--opencode', 'Use opencode run for processing')
-    .action((opts) => queueProcessCommand({ quiet: opts.quiet, codex: opts.codex, claude: opts.claude, antigravity: opts.antigravity, vibe: opts.vibe, opencode: opts.opencode }));
+    .option('--batch', 'Submit pending items as an async batch job (Mistral or OpenRouter)')
+    .option('--provider <provider>', 'Batch provider when --batch is set (mistral | openrouter)')
+    .option('--model <id>', 'Model ID when --batch is set')
+    .option('--wait', 'Poll until batch completes when --batch is set')
+    .option('--poll-interval <seconds>', 'Polling interval in seconds when --wait is set', '15')
+    .option('--project <name>', 'Filter by project name when --batch is set')
+    .option('--limit <n>', 'Limit number of sessions when --batch is set')
+    .action((opts) => queueProcessCommand({
+      quiet: opts.quiet,
+      codex: opts.codex,
+      claude: opts.claude,
+      antigravity: opts.antigravity,
+      vibe: opts.vibe,
+      opencode: opts.opencode,
+      batch: opts.batch,
+      provider: opts.provider,
+      model: opts.model,
+      wait: opts.wait,
+      pollInterval: opts.pollInterval ? parseInt(opts.pollInterval, 10) : 15,
+      project: opts.project,
+      limit: opts.limit ? parseInt(opts.limit, 10) : undefined,
+    }));
 
   queueCmd
     .command('retry [session_id]')

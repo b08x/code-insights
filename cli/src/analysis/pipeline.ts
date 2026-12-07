@@ -67,7 +67,7 @@ const ARCHITECTURE_TIMEOUT_MS = 15_000;
 const ARCHITECTURE_MAX_CHARS = 16_000;
 
 /** Minimum genuine human messages for a prompt-quality analysis to be meaningful. */
-const MIN_HUMAN_MESSAGES_FOR_PQ = 2;
+export const MIN_HUMAN_MESSAGES_FOR_PQ = 2;
 
 /** Chunk calls in flight at once (order of results is still the chunk order). */
 const CHUNK_CONCURRENCY = 3;
@@ -253,7 +253,7 @@ export function buildSessionMeta(session: SessionData): SessionMetadata | undefi
   };
 }
 
-const defaultEstimateTokens = (text: string): number => Math.ceil(text.length / 4);
+export const defaultEstimateTokens = (text: string): number => Math.ceil(text.length / 4);
 
 /**
  * Split messages into chunks of at most 0.8 x budget. Sizes use the formatted text of each
@@ -323,7 +323,7 @@ export function mergeAnalysisResponses(responses: AnalysisResponse[]): AnalysisR
 }
 
 /** Keep the start and end of an over-long conversation; the middle is what gets dropped. */
-function truncateHeadTail(text: string, budgetTokens: number, estimate: (t: string) => number): string {
+export function truncateHeadTail(text: string, budgetTokens: number, estimate: (t: string) => number): string {
   const tokens = estimate(text);
   if (tokens <= budgetTokens) return text;
   const keep = Math.floor((budgetTokens / tokens) * text.length * 0.8);
@@ -334,7 +334,7 @@ function truncateHeadTail(text: string, budgetTokens: number, estimate: (t: stri
 
 // ── DB loading ────────────────────────────────────────────────────────────────
 
-interface SessionRow {
+export interface SessionRow {
   id: string;
   project_id: string;
   project_name: string;
@@ -347,7 +347,7 @@ interface SessionRow {
   slash_commands: string | null;
 }
 
-function loadSessionRow(sessionId: string): SessionRow | undefined {
+export function loadSessionRow(sessionId: string): SessionRow | undefined {
   return getDb().prepare(`
     SELECT id, project_id, project_name, project_path, summary, ended_at,
            message_count, compact_count, auto_compact_count, slash_commands
@@ -356,7 +356,7 @@ function loadSessionRow(sessionId: string): SessionRow | undefined {
   `).get(sessionId) as SessionRow | undefined;
 }
 
-function loadMessageRows(sessionId: string): SQLiteMessageRow[] {
+export function loadMessageRows(sessionId: string): SQLiteMessageRow[] {
   return getDb().prepare(`
     SELECT id, session_id, type, content, thinking, tool_calls, tool_results, usage, timestamp, parent_id
     FROM messages
@@ -366,7 +366,7 @@ function loadMessageRows(sessionId: string): SQLiteMessageRow[] {
 }
 
 /** SessionRow uses null for optional columns; SessionData (shared converter contract) uses undefined. */
-function toSessionData(row: SessionRow): SessionData {
+export function toSessionData(row: SessionRow): SessionData {
   return {
     id: row.id,
     project_id: row.project_id,
@@ -519,7 +519,7 @@ interface BuiltPrompt {
  * into [cached conversation block, rest]; flattening the blocks reproduces `userPrompt` exactly,
  * so the hash does not depend on the transport.
  */
-function buildPrompt(conversation: string, rest: string, cache: boolean): BuiltPrompt {
+export function buildPrompt(conversation: string, rest: string, cache: boolean): BuiltPrompt {
   const block = buildCacheableConversationBlock(conversation);
   const userPrompt = `${block.text}${rest}`;
   if (!cache) return { userPrompt };

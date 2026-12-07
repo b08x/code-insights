@@ -16,7 +16,7 @@ import { getDb } from './client.js';
 
 export interface QueueItem {
   session_id: string;
-  status: 'pending' | 'processing' | 'completed' | 'failed';
+  status: 'pending' | 'processing' | 'batched' | 'completed' | 'failed';
   runner_type: string;
   enqueued_at: string;
   started_at: string | null;
@@ -24,11 +24,13 @@ export interface QueueItem {
   error_message: string | null;
   attempt_count: number;
   max_attempts: number;
+  batch_id?: string | null;
 }
 
 export interface QueueStatus {
   pending: number;
   processing: number;
+  batched: number;
   completed: number;
   failed: number;
   items: QueueItem[];
@@ -78,17 +80,19 @@ export function claimNext(): QueueItem | null {
   const db = getDb();
   // RETURNING * makes the claim and fetch a single atomic operation,
   // eliminating the UPDATE + SELECT timing window.
-  return db.prepare(
+  // Exclude items claimed by an in-flight batch job (batch_id IS NOT NULL).
+  return (db.prepare(
     `UPDATE analysis_queue
      SET status = 'processing', started_at = datetime('now')
      WHERE session_id = (
        SELECT session_id FROM analysis_queue
        WHERE status = 'pending'
+         AND batch_id IS NULL
        ORDER BY enqueued_at ASC
        LIMIT 1
      )
      RETURNING *`
-  ).get() as QueueItem | null;
+  ).get() as QueueItem | undefined) ?? null;
 }
 
 /**
@@ -98,7 +102,7 @@ export function markCompleted(sessionId: string): void {
   const db = getDb();
   db.prepare(
     `UPDATE analysis_queue
-     SET status = 'completed', completed_at = datetime('now'), error_message = NULL
+     SET status = 'completed', completed_at = datetime('now'), error_message = NULL, batch_id = NULL
      WHERE session_id = ?`
   ).run(sessionId);
 }
@@ -119,7 +123,8 @@ export function markFailed(sessionId: string, errorMessage: string): void {
            WHEN attempt_count + 1 >= max_attempts THEN 'failed'
            ELSE 'pending'
          END,
-         started_at = NULL
+         started_at = NULL,
+         batch_id = NULL
      WHERE session_id = ?`
   ).run(errorMessage, sessionId);
 }
@@ -128,6 +133,7 @@ export function markFailed(sessionId: string, errorMessage: string): void {
  * Reset stale 'processing' items back to 'pending'.
  * Items stuck in 'processing' for more than 10 minutes are considered stale
  * (worker was killed or crashed mid-analysis).
+ * Never resets items linked to an in-flight batch job.
  */
 export function resetStale(): number {
   const db = getDb();
@@ -135,6 +141,7 @@ export function resetStale(): number {
     `UPDATE analysis_queue
      SET status = 'pending', started_at = NULL
      WHERE status = 'processing'
+       AND batch_id IS NULL
        AND started_at < datetime('now', '-10 minutes')`
   ).run();
   return result.changes;
@@ -173,20 +180,22 @@ export function getQueueStatus(): QueueStatus {
     `SELECT
        SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) as pending,
        SUM(CASE WHEN status = 'processing' THEN 1 ELSE 0 END) as processing,
+       SUM(CASE WHEN status = 'batched' THEN 1 ELSE 0 END) as batched,
        SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) as completed,
        SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed
      FROM analysis_queue`
-  ).get() as { pending: number | null; processing: number | null; completed: number | null; failed: number | null };
+  ).get() as { pending: number | null; processing: number | null; batched: number | null; completed: number | null; failed: number | null };
 
   const items = db.prepare(
     `SELECT * FROM analysis_queue
-     WHERE status IN ('pending', 'processing', 'failed')
+     WHERE status IN ('pending', 'processing', 'batched', 'failed')
      ORDER BY enqueued_at ASC`
   ).all() as QueueItem[];
 
   return {
     pending: counts.pending ?? 0,
     processing: counts.processing ?? 0,
+    batched: counts.batched ?? 0,
     completed: counts.completed ?? 0,
     failed: counts.failed ?? 0,
     items,

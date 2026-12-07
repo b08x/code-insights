@@ -15,6 +15,8 @@ export interface MigrationResult {
   v16Applied: boolean;
   v17Applied: boolean;
   v18Applied: boolean;
+  v19Applied: boolean;
+  v20Applied: boolean;
 }
 
 /**
@@ -35,6 +37,8 @@ export interface MigrationResult {
  * Version 12: Create FTS5 virtual table messages_fts and triggers for full-text search
  * Version 17: Add chat_conversations / chat_messages for the persistent agent chat
  * Version 18: Add student_identity + prompt_version_id provenance columns to insights and session_facets
+ * Version 19: Add batch_jobs, batch_items tables and analysis_queue.batch_id column for async batch processing
+ * Version 20: Add Map-Reduce batch columns (phase, parent_batch_id, chunk_index, total_chunks, result_json)
  */
 export function runMigrations(db: Database.Database): MigrationResult {
   // Create schema_version table first if it doesn't exist.
@@ -146,7 +150,23 @@ export function runMigrations(db: Database.Database): MigrationResult {
     v18Applied = true;
   }
 
-  return { v6Applied, v7Applied, v8Applied, v9Applied, v10Applied, v11Applied, v12Applied, v13Applied, v14Applied, v15Applied, v16Applied, v17Applied, v18Applied };
+  let v19Applied = false;
+  if (currentVersion < 19) {
+    applyV19(db);
+    v19Applied = true;
+  }
+
+  let v20Applied = false;
+  if (currentVersion < 20) {
+    applyV20(db);
+    v20Applied = true;
+  } else {
+    // Guard against databases where schema_version >= 20 was recorded by an
+    // earlier branch/experiment before Map-Reduce batch columns existed.
+    ensureBatchSchema(db);
+  }
+
+  return { v6Applied, v7Applied, v8Applied, v9Applied, v10Applied, v11Applied, v12Applied, v13Applied, v14Applied, v15Applied, v16Applied, v17Applied, v18Applied, v19Applied, v20Applied };
 }
 
 function getCurrentVersion(db: Database.Database): number {
@@ -507,4 +527,116 @@ function applyV18(db: Database.Database): void {
     }
   }
   db.prepare('INSERT OR IGNORE INTO schema_version (version) VALUES (?)').run(18);
+}
+
+function ensureBatchSchema(db: Database.Database): void {
+  const batchJobsCols = db.prepare(`PRAGMA table_info(batch_jobs)`).all() as Array<{ name: string }>;
+  if (batchJobsCols.length > 0 && !batchJobsCols.some(c => c.name === 'id')) {
+    const countRow = db.prepare(`SELECT COUNT(*) AS count FROM batch_jobs`).get() as { count: number };
+    if (countRow.count > 0) {
+      throw new Error(
+        `Legacy batch_jobs table contains ${countRow.count} row(s) with an incompatible schema; manual migration required.`
+      );
+    }
+    db.exec(`DROP TABLE batch_jobs`);
+  }
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS batch_jobs (
+      id                 TEXT PRIMARY KEY,
+      provider           TEXT NOT NULL,
+      model              TEXT NOT NULL,
+      remote_job_id      TEXT,
+      status             TEXT NOT NULL DEFAULT 'pending',
+      phase              TEXT NOT NULL DEFAULT 'single',
+      parent_batch_id    TEXT,
+      total_requests     INTEGER NOT NULL DEFAULT 0,
+      completed_requests INTEGER NOT NULL DEFAULT 0,
+      failed_requests    INTEGER NOT NULL DEFAULT 0,
+      estimated_cost_usd REAL,
+      actual_cost_usd    REAL,
+      error_message      TEXT,
+      created_at         TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at         TEXT NOT NULL DEFAULT (datetime('now')),
+      completed_at       TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_batch_jobs_status ON batch_jobs(status);
+    CREATE INDEX IF NOT EXISTS idx_batch_jobs_created_at ON batch_jobs(created_at DESC);
+  `);
+
+  const currentJobCols = db.prepare(`PRAGMA table_info(batch_jobs)`).all() as Array<{ name: string }>;
+  if (!currentJobCols.some(c => c.name === 'phase')) {
+    db.exec(`ALTER TABLE batch_jobs ADD COLUMN phase TEXT NOT NULL DEFAULT 'single'`);
+  }
+  if (!currentJobCols.some(c => c.name === 'parent_batch_id')) {
+    db.exec(`ALTER TABLE batch_jobs ADD COLUMN parent_batch_id TEXT`);
+  }
+
+  const existingItemsTable = db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'batch_items'`)
+    .get() as { sql: string } | undefined;
+
+  if (existingItemsTable && !existingItemsTable.sql.includes('session_chunk')) {
+    db.exec(`
+      CREATE TABLE batch_items_new (
+        custom_id         TEXT PRIMARY KEY,
+        batch_id          TEXT NOT NULL REFERENCES batch_jobs(id) ON DELETE CASCADE,
+        session_id        TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        pass              TEXT NOT NULL CHECK(pass IN ('session', 'prompt_quality', 'session_chunk', 'session_reduce')),
+        chunk_index       INTEGER,
+        total_chunks      INTEGER,
+        result_json       TEXT,
+        prompt_version_id TEXT,
+        student_identity  TEXT,
+        status            TEXT NOT NULL DEFAULT 'pending',
+        error_message     TEXT
+      );
+      INSERT INTO batch_items_new (custom_id, batch_id, session_id, pass, prompt_version_id, student_identity, status, error_message)
+      SELECT custom_id, batch_id, session_id, pass, prompt_version_id, student_identity, status, error_message FROM batch_items;
+      DROP TABLE batch_items;
+      ALTER TABLE batch_items_new RENAME TO batch_items;
+      CREATE INDEX IF NOT EXISTS idx_batch_items_batch_id ON batch_items(batch_id);
+      CREATE INDEX IF NOT EXISTS idx_batch_items_session_id ON batch_items(session_id);
+    `);
+  } else {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS batch_items (
+        custom_id         TEXT PRIMARY KEY,
+        batch_id          TEXT NOT NULL REFERENCES batch_jobs(id) ON DELETE CASCADE,
+        session_id        TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        pass              TEXT NOT NULL CHECK(pass IN ('session', 'prompt_quality', 'session_chunk', 'session_reduce')),
+        chunk_index       INTEGER,
+        total_chunks      INTEGER,
+        result_json       TEXT,
+        prompt_version_id TEXT,
+        student_identity  TEXT,
+        status            TEXT NOT NULL DEFAULT 'pending',
+        error_message     TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_batch_items_batch_id ON batch_items(batch_id);
+      CREATE INDEX IF NOT EXISTS idx_batch_items_session_id ON batch_items(session_id);
+    `);
+  }
+
+  const hasAnalysisQueue = db
+    .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'analysis_queue'`)
+    .get();
+  if (hasAnalysisQueue) {
+    try {
+      db.exec(`ALTER TABLE analysis_queue ADD COLUMN batch_id TEXT`);
+    } catch (e: any) {
+      if (!e.message?.includes('duplicate column')) throw e;
+    }
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_analysis_queue_batch_id ON analysis_queue(batch_id)`);
+  }
+}
+
+function applyV19(db: Database.Database): void {
+  ensureBatchSchema(db);
+  db.prepare('INSERT OR IGNORE INTO schema_version (version) VALUES (?)').run(19);
+}
+
+function applyV20(db: Database.Database): void {
+  ensureBatchSchema(db);
+  db.prepare('INSERT OR IGNORE INTO schema_version (version) VALUES (?)').run(20);
 }
