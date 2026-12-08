@@ -68,13 +68,37 @@ import {
 import { parseAnalysisResponse, parsePromptQualityResponse } from './response-parsers.js';
 
 const ESTIMATED_OUTPUT_TOKENS_PER_REQUEST = 1500;
-export const DEFAULT_MAX_BYTES_PER_BATCH = 15 * 1024 * 1024; // 15 MB JSONL upload cap
+export const DEFAULT_MAX_BYTES_PER_BATCH = 15 * 1024 * 1024; // 15 MB JSONL upload cap (Mistral)
+export const DEFAULT_MAX_BYTES_PER_BATCH_BY_PROVIDER: Record<BatchProvider, number> = {
+  mistral: DEFAULT_MAX_BYTES_PER_BATCH,
+  openrouter: 2 * 1024 * 1024, // 2 MB JSON POST cap to avoid gateway/socket drops on large batches
+};
+
+function formatErrorChain(err: unknown): string {
+  const parts: string[] = [];
+  let cur: unknown = err;
+  const seen = new Set<unknown>();
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    if (cur instanceof Error) {
+      parts.push(cur.message);
+      cur = cur.cause;
+    } else {
+      parts.push(String(cur));
+      break;
+    }
+  }
+  return parts.join(' <- ');
+}
 
 export interface PrepareBatchOptions {
   provider: BatchProvider;
   model: string;
   sessionIds?: string[];
   unanalyzed?: boolean;
+  promptQualityMissing?: boolean;
+  period?: string;
+  passes?: Array<'session' | 'prompt_quality'>;
   project?: string;
   limit?: number;
   temperature?: number;
@@ -464,154 +488,169 @@ export function prepareBatchRequests(options: PrepareBatchOptions): PrepareBatch
     const session = toSessionData(row);
     const formatted = formatMessagesForAnalysis(messages);
     const sessionMeta = buildSessionMeta(session);
-    const loopSignal = detectRageLoopHeuristic(messages);
-
-    const sessionInstructions = buildSessionAnalysisInstructions(
-      session.project_name,
-      session.summary,
-      sessionMeta,
-      loopSignal,
-      undefined,
-      sessionPrompt.components
-    );
-    const sessionBuilt = buildPrompt(formatted, `\n${sessionInstructions}`, false);
-    const sessionEstTokens = defaultEstimateTokens(
-      `${SHARED_ANALYST_SYSTEM_PROMPT}\n${sessionBuilt.userPrompt}`
-    );
 
     const groupRequests: BatchRequestItem[] = [];
     const groupItems: PreparedBatchItemMeta[] = [];
     let isMap = false;
 
-    if (sessionEstTokens <= maxInputTokens) {
-      const sessionCustomId = makeBatchCustomId(sessionId, 'session');
-      groupRequests.push({
-        customId: sessionCustomId,
-        model: options.model,
-        messages: [
-          { role: 'system', content: SHARED_ANALYST_SYSTEM_PROMPT },
-          { role: 'user', content: sessionBuilt.userPrompt },
-        ],
-        temperature,
-        ...(maxTokens !== undefined ? { maxTokens } : {}),
-        ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-      });
-      groupItems.push({
-        customId: sessionCustomId,
-        sessionId,
-        pass: 'session',
-        promptVersionId: sessionPrompt.versionId,
-        studentIdentity: studentKey,
-        estimatedInputTokens: sessionEstTokens,
-      });
-    } else {
-      isMap = true;
-      const msgChunks = chunkMessages(messages, defaultEstimateTokens, maxInputTokens);
-      options.log?.(
-        `Chunking oversized session ${sessionId} (${sessionEstTokens} est. tokens > ${maxInputTokens} maxInputTokens) into ${msgChunks.length} map chunk(s).`
-      );
-
-      const chunkInstructions = buildSessionAnalysisInstructions(
+    if (includeSessionPass && sessionPrompt) {
+      const loopSignal = detectRageLoopHeuristic(messages);
+      const sessionInstructions = buildSessionAnalysisInstructions(
         session.project_name,
         session.summary,
         sessionMeta,
-        undefined,
+        loopSignal,
         undefined,
         sessionPrompt.components
       );
+      const sessionBuilt = buildPrompt(formatted, `\n${sessionInstructions}`, false);
+      const sessionEstTokens = defaultEstimateTokens(
+        `${SHARED_ANALYST_SYSTEM_PROMPT}\n${sessionBuilt.userPrompt}`
+      );
 
-      let userOffset = 0;
-      let assistantOffset = 0;
-      for (let i = 0; i < msgChunks.length; i++) {
-        const chunk = msgChunks[i];
-        const previousTimestamp =
-          i > 0 ? msgChunks[i - 1][msgChunks[i - 1].length - 1].timestamp : undefined;
-        const chunkText = formatMessagesForAnalysis(chunk, {
-          userStart: userOffset,
-          assistantStart: assistantOffset,
-          previousTimestamp,
-        });
-        const turns = countTurns(chunk);
-        userOffset += turns.user;
-        assistantOffset += turns.assistant;
-
-        const chunkBuilt = buildPrompt(chunkText, `\n${chunkInstructions}`, false);
-        const chunkTokens = defaultEstimateTokens(
-          `${SHARED_ANALYST_SYSTEM_PROMPT}\n${chunkBuilt.userPrompt}`
-        );
-        const customId = makeBatchCustomId(sessionId, 'session_chunk', i);
-
+      if (sessionEstTokens <= maxInputTokens) {
+        const sessionCustomId = makeBatchCustomId(sessionId, 'session');
         groupRequests.push({
-          customId,
+          customId: sessionCustomId,
           model: options.model,
           messages: [
             { role: 'system', content: SHARED_ANALYST_SYSTEM_PROMPT },
-            { role: 'user', content: chunkBuilt.userPrompt },
+            { role: 'user', content: sessionBuilt.userPrompt },
           ],
           temperature,
           ...(maxTokens !== undefined ? { maxTokens } : {}),
           ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
         });
         groupItems.push({
-          customId,
+          customId: sessionCustomId,
           sessionId,
-          pass: 'session_chunk',
-          chunkIndex: i,
-          totalChunks: msgChunks.length,
+          pass: 'session',
           promptVersionId: sessionPrompt.versionId,
           studentIdentity: studentKey,
-          estimatedInputTokens: chunkTokens,
+          estimatedInputTokens: sessionEstTokens,
         });
+      } else {
+        isMap = true;
+        const msgChunks = chunkMessages(messages, defaultEstimateTokens, maxInputTokens);
+        options.log?.(
+          `Chunking oversized session ${sessionId} (${sessionEstTokens} est. tokens > ${maxInputTokens} maxInputTokens) into ${msgChunks.length} map chunk(s).`
+        );
+
+        const chunkInstructions = buildSessionAnalysisInstructions(
+          session.project_name,
+          session.summary,
+          sessionMeta,
+          undefined,
+          undefined,
+          sessionPrompt.components
+        );
+
+        let userOffset = 0;
+        let assistantOffset = 0;
+        for (let i = 0; i < msgChunks.length; i++) {
+          const chunk = msgChunks[i];
+          const previousTimestamp =
+            i > 0 ? msgChunks[i - 1][msgChunks[i - 1].length - 1].timestamp : undefined;
+          const chunkText = formatMessagesForAnalysis(chunk, {
+            userStart: userOffset,
+            assistantStart: assistantOffset,
+            previousTimestamp,
+          });
+          const turns = countTurns(chunk);
+          userOffset += turns.user;
+          assistantOffset += turns.assistant;
+
+          const chunkBuilt = buildPrompt(chunkText, `\n${chunkInstructions}`, false);
+          const chunkTokens = defaultEstimateTokens(
+            `${SHARED_ANALYST_SYSTEM_PROMPT}\n${chunkBuilt.userPrompt}`
+          );
+          const customId = makeBatchCustomId(sessionId, 'session_chunk', i);
+
+          groupRequests.push({
+            customId,
+            model: options.model,
+            messages: [
+              { role: 'system', content: SHARED_ANALYST_SYSTEM_PROMPT },
+              { role: 'user', content: chunkBuilt.userPrompt },
+            ],
+            temperature,
+            ...(maxTokens !== undefined ? { maxTokens } : {}),
+            ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+          });
+          groupItems.push({
+            customId,
+            sessionId,
+            pass: 'session_chunk',
+            chunkIndex: i,
+            totalChunks: msgChunks.length,
+            promptVersionId: sessionPrompt.versionId,
+            studentIdentity: studentKey,
+            estimatedInputTokens: chunkTokens,
+          });
+        }
       }
     }
 
-    const humanMessages = messages.filter(
-      m => m.type === 'user' && classifyStoredUserMessage(m.content) === 'human'
-    );
-    if (humanMessages.length >= MIN_HUMAN_MESSAGES_FOR_PQ) {
-      const assistantCount = messages.filter(m => m.type === 'assistant').length;
-      const pqInstructions = buildPromptQualityInstructions(
-        session.project_name,
-        {
-          humanMessageCount: humanMessages.length,
-          assistantMessageCount: assistantCount,
-          toolExchangeCount: messages.length - humanMessages.length - assistantCount,
-        },
-        sessionMeta,
-        pqPrompt.components
+    if (includePqPass && pqPrompt) {
+      const humanMessages = messages.filter(
+        m => m.type === 'user' && classifyStoredUserMessage(m.content) === 'human'
       );
-      const pqConvBudget = Math.max(
-        1000,
-        maxInputTokens - defaultEstimateTokens(`${SHARED_ANALYST_SYSTEM_PROMPT}\n${pqInstructions}`) - 500
-      );
-      const pqConversation = truncateHeadTail(formatted, pqConvBudget, defaultEstimateTokens);
-      const pqBuilt = buildPrompt(pqConversation, `\n${pqInstructions}`, false);
-      const pqEstTokens = defaultEstimateTokens(
-        `${SHARED_ANALYST_SYSTEM_PROMPT}\n${pqBuilt.userPrompt}`
-      );
+      if (humanMessages.length >= MIN_HUMAN_MESSAGES_FOR_PQ) {
+        const assistantCount = messages.filter(m => m.type === 'assistant').length;
+        const pqInstructions = buildPromptQualityInstructions(
+          session.project_name,
+          {
+            humanMessageCount: humanMessages.length,
+            assistantMessageCount: assistantCount,
+            toolExchangeCount: messages.length - humanMessages.length - assistantCount,
+          },
+          sessionMeta,
+          pqPrompt.components
+        );
+        const pqConvBudget = Math.max(
+          1000,
+          maxInputTokens - defaultEstimateTokens(`${SHARED_ANALYST_SYSTEM_PROMPT}\n${pqInstructions}`) - 500
+        );
+        const pqConversation = truncateHeadTail(formatted, pqConvBudget, defaultEstimateTokens);
+        const pqBuilt = buildPrompt(pqConversation, `\n${pqInstructions}`, false);
+        const pqEstTokens = defaultEstimateTokens(
+          `${SHARED_ANALYST_SYSTEM_PROMPT}\n${pqBuilt.userPrompt}`
+        );
 
-      if (pqEstTokens <= maxInputTokens) {
-        const pqCustomId = makeBatchCustomId(sessionId, 'prompt_quality');
-        groupRequests.push({
-          customId: pqCustomId,
-          model: options.model,
-          messages: [
-            { role: 'system', content: SHARED_ANALYST_SYSTEM_PROMPT },
-            { role: 'user', content: pqBuilt.userPrompt },
-          ],
-          temperature,
-          ...(maxTokens !== undefined ? { maxTokens } : {}),
-          ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-        });
-        groupItems.push({
-          customId: pqCustomId,
-          sessionId,
-          pass: 'prompt_quality',
-          promptVersionId: pqPrompt.versionId,
-          studentIdentity: studentKey,
-          estimatedInputTokens: pqEstTokens,
-        });
+        if (pqEstTokens <= maxInputTokens) {
+          const pqCustomId = makeBatchCustomId(sessionId, 'prompt_quality');
+          groupRequests.push({
+            customId: pqCustomId,
+            model: options.model,
+            messages: [
+              { role: 'system', content: SHARED_ANALYST_SYSTEM_PROMPT },
+              { role: 'user', content: pqBuilt.userPrompt },
+            ],
+            temperature,
+            ...(maxTokens !== undefined ? { maxTokens } : {}),
+            ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+          });
+          groupItems.push({
+            customId: pqCustomId,
+            sessionId,
+            pass: 'prompt_quality',
+            promptVersionId: pqPrompt.versionId,
+            studentIdentity: studentKey,
+            estimatedInputTokens: pqEstTokens,
+          });
+        } else if (!includeSessionPass) {
+          skippedOversized.push(sessionId);
+          options.log?.(
+            `Skipping PQ for oversized session ${sessionId} (${pqEstTokens} est. tokens > ${maxInputTokens} maxInputTokens).`
+          );
+        }
+      } else if (!includeSessionPass) {
+        skippedEmpty.push(sessionId);
       }
+    }
+
+    if (groupRequests.length === 0) {
+      continue;
     }
 
     const estimatedBytes = groupRequests.reduce((sum, r) => sum + estimateRequestBytes(r), 0);

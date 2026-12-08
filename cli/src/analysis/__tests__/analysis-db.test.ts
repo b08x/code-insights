@@ -12,6 +12,7 @@ import {
   convertPQToInsightRow,
   saveSessionStepsToDb,
 } from '../analysis-db.js';
+import { parseAnalysisResponse, parsePromptQualityResponse } from '../response-parsers.js';
 import type { SessionData } from '../analysis-db.js';
 import type { AnalysisResponse, PromptQualityResponse, SemanticStep } from '../prompt-types.js';
 
@@ -366,6 +367,36 @@ describe('saveFacetsToDb analysisVersion parameter', () => {
     expect(parsed.data.facets?.effective_patterns).toEqual([
       { category: 'uncategorized', description: 'Raw string pattern', confidence: 50 },
     ]);
+  });
+
+  it('parsePromptQualityResponse ignores embedded markdown code fences inside raw JSON string values', () => {
+    const raw = JSON.stringify({
+      efficiency_score: 84,
+      message_overhead: 0,
+      assessment: 'Strong request.',
+      takeaways: [
+        {
+          type: 'improve',
+          category: 'missing-acceptance-criteria',
+          label: 'Include fenced evidence',
+          better_prompt: 'Input evidence:\n```\ncode-insights reflect backfill -p 30d --prompt-quality\nFound 423 sessions missing PQ analysis.\n```\nDone.',
+          why: 'Explicit.',
+        },
+      ],
+      findings: [],
+      dimension_scores: {
+        context_provision: 78,
+        request_specificity: 80,
+        scope_management: 88,
+        information_timing: 90,
+        correction_quality: 85,
+      },
+    });
+
+    const parsed = parsePromptQualityResponse(raw);
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.efficiency_score).toBe(84);
   });
 });
 

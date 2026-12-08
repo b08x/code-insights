@@ -27,9 +27,17 @@ export function extractJsonPayload(response: string): string | null {
   const tagged = response.match(/<json>\s*([\s\S]*?)\s*<\/json>/i);
   if (tagged?.[1]) return tagged[1].trim();
 
-  // 2. Markdown code blocks (common LLM output)
-  const codeBlock = response.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
-  if (codeBlock?.[1]) return codeBlock[1].trim();
+  const trimmed = response.trimStart();
+
+  // 2. Markdown code blocks when the response is wrapped in a fence (not raw JSON).
+  // Skip when the response already starts with '{' so embedded ``` snippets inside
+  // JSON string values (e.g. better_prompt examples) never hijack extraction.
+  if (!trimmed.startsWith('{')) {
+    const codeBlock = response.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+    if (codeBlock?.[1] && codeBlock[1].trimStart().startsWith('{')) {
+      return codeBlock[1].trim();
+    }
+  }
 
   // 3. Look for the largest balanced { ... } block.
   let bestBlock: string | null = null;

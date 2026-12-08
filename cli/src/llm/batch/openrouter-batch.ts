@@ -114,7 +114,21 @@ export class OpenRouterBatchClient implements BatchClient {
   private readonly client: OpenRouter;
 
   constructor(options: OpenRouterBatchClientOptions) {
-    this.client = options.client ?? new OpenRouter({ apiKey: options.apiKey });
+    this.client =
+      options.client ??
+      new OpenRouter({
+        apiKey: options.apiKey,
+        retryConfig: {
+          strategy: 'backoff',
+          backoff: {
+            initialInterval: 500,
+            maxInterval: 10000,
+            exponent: 2,
+            maxElapsedTime: 30000,
+          },
+          retryConnectionErrors: true,
+        },
+      });
     this.maxRequestsPerBatch = options.maxRequestsPerBatch ?? DEFAULT_MAX_REQUESTS_PER_BATCH.openrouter;
   }
 

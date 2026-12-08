@@ -13,6 +13,7 @@ vi.mock('../../utils/config.js', () => ({
 }));
 
 import {
+  DEFAULT_MAX_BYTES_PER_BATCH_BY_PROVIDER,
   findBackfillPqSessionIds,
   makeBatchCustomId,
   prepareBatchRequests,
@@ -513,5 +514,10 @@ describe('batch-runner', () => {
       .all('s-pq-only') as Array<{ id: string; type: string }>;
     expect(insights.map(r => r.type)).toEqual(['prompt_quality', 'summary']);
     expect(insights.find(r => r.type === 'summary')?.id).toBe('sum-1');
+  });
+
+  it('uses smaller default byte cap for openrouter than mistral', () => {
+    expect(DEFAULT_MAX_BYTES_PER_BATCH_BY_PROVIDER.openrouter).toBe(2 * 1024 * 1024);
+    expect(DEFAULT_MAX_BYTES_PER_BATCH_BY_PROVIDER.mistral).toBe(15 * 1024 * 1024);
   });
 });
