@@ -40,6 +40,9 @@ export interface BatchSubmitOptions {
   wait?: boolean;
   pollInterval?: number;
   unanalyzed?: boolean;
+  promptQuality?: boolean;
+  period?: string;
+  sessionIds?: string[];
   project?: string;
   limit?: number;
   temperature?: number;
@@ -238,7 +241,11 @@ export async function batchSubmitCommand(opts: BatchSubmitOptions = {}): Promise
   const submitted = await submitBatchJobs(client, {
     provider,
     model,
+    sessionIds: opts.sessionIds,
     unanalyzed: opts.unanalyzed,
+    promptQualityMissing: opts.promptQuality,
+    period: opts.period,
+    passes: opts.promptQuality ? ['prompt_quality'] : undefined,
     project: opts.project,
     limit: opts.limit,
     temperature: opts.temperature,
@@ -251,6 +258,8 @@ export async function batchSubmitCommand(opts: BatchSubmitOptions = {}): Promise
   if (submitted.batches.length === 0) {
     if (quiet) {
       process.stdout.write(JSON.stringify(submitted) + '\n');
+    } else if (opts.promptQuality) {
+      log(chalk.dim('[Code Insights] No eligible sessions missing prompt quality analysis for batch submission.'));
     } else if (!opts.unanalyzed && submitted.skippedOversized.length === 0) {
       log(chalk.dim('[Code Insights] No pending items in analysis_queue. Pass --unanalyzed to submit unanalyzed sessions.'));
     } else {
@@ -783,6 +792,8 @@ export function buildBatchCommand(): Command {
     .option('--wait', 'Poll until batch completes and collect results')
     .option('--poll-interval <seconds>', 'Polling interval in seconds when --wait is set')
     .option('--unanalyzed', 'Select unanalyzed sessions instead of pending analysis_queue items')
+    .option('--prompt-quality', 'Submit prompt quality analysis only for sessions missing or with outdated PQ insights')
+    .option('-p, --period <period>', 'Filter sessions by period (7d, 30d, 90d, all, or YYYY-WNN) with --prompt-quality', 'all')
     .option('--project <name>', 'Filter sessions by project name')
     .option('--limit <n>', 'Maximum number of sessions to include')
     .option('--temperature <n>', 'Override sampling temperature (0.0 - 2.0)')
@@ -798,6 +809,8 @@ export function buildBatchCommand(): Command {
           wait: opts.wait,
           pollInterval: opts.pollInterval !== undefined ? parseInt(opts.pollInterval, 10) : undefined,
           unanalyzed: opts.unanalyzed,
+          promptQuality: opts.promptQuality,
+          period: opts.period,
           project: opts.project,
           limit: opts.limit ? parseInt(opts.limit, 10) : undefined,
           temperature: opts.temperature !== undefined ? Number(opts.temperature) : undefined,

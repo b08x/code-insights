@@ -25,6 +25,7 @@ import {
   resolveBatchProviderAndModel,
 } from '../batch.js';
 import { queueProcessCommand } from '../queue.js';
+import { backfillPqAction } from '../reflect.js';
 import { getBatchJob } from '../../db/batch.js';
 import { enqueue, getQueueStatus } from '../../db/queue.js';
 import type { BatchClient } from '../../llm/batch/types.js';
@@ -309,5 +310,87 @@ describe('CLI batch commands', () => {
 
     const shown = await batchConfigCommand({ show: true, quiet: true });
     expect(shown).toEqual(saved);
+  });
+
+  it('batchSubmitCommand --prompt-quality submits only prompt_quality requests for missing PQ sessions', async () => {
+    seedSession(testDb, 's-pq-1');
+    testDb.exec(`
+      INSERT INTO insights (id, session_id, project_id, project_name, type, title, summary, content, confidence, metadata, timestamp)
+      VALUES ('sum-pq-1', 's-pq-1', 'p1', 'test-project', 'summary', 'Sum', 'Sum', 'Body', 0.8, '{}', datetime('now'));
+    `);
+
+    const mockClient: BatchClient = {
+      provider: 'mistral',
+      maxRequestsPerBatch: 100,
+      submit: vi.fn().mockResolvedValue({ remoteJobId: 'rem-pq-cmd', status: 'pending' }),
+      getStatus: vi.fn(),
+      getResults: vi.fn(),
+      cancel: vi.fn(),
+    };
+
+    const batches = await batchSubmitCommand({
+      provider: 'mistral',
+      model: 'mistral-small-latest',
+      promptQuality: true,
+      period: '30d',
+      quiet: true,
+      client: mockClient,
+    });
+
+    expect(batches).toHaveLength(1);
+    expect(batches[0].totalRequests).toBe(1);
+    const submitCalls = (mockClient.submit as any).mock.calls;
+    expect(submitCalls[0][0]).toHaveLength(1);
+    expect(submitCalls[0][0][0].customId).toBe('s-pq-1__prompt_quality');
+  });
+
+  it('backfillPqAction --batch supports dry-run and full batch submit+collect', async () => {
+    seedSession(testDb, 's-refl-1');
+    testDb.exec(`
+      INSERT INTO insights (id, session_id, project_id, project_name, type, title, summary, content, confidence, metadata, timestamp)
+      VALUES ('sum-refl-1', 's-refl-1', 'p1', 'test-project', 'summary', 'Sum', 'Sum', 'Body', 0.8, '{}', datetime('now'));
+    `);
+
+    const mockClient: BatchClient = {
+      provider: 'openrouter',
+      maxRequestsPerBatch: 100,
+      submit: vi.fn().mockResolvedValue({ remoteJobId: 'or-refl-1', status: 'pending' }),
+      getStatus: vi.fn().mockResolvedValue({
+        remoteJobId: 'or-refl-1',
+        status: 'completed',
+        totalRequests: 1,
+        completedRequests: 1,
+        failedRequests: 0,
+      }),
+      getResults: vi.fn().mockResolvedValue([
+        { customId: 's-refl-1__prompt_quality', content: VALID_PQ_JSON, inputTokens: 35, outputTokens: 18, error: null },
+      ]),
+      cancel: vi.fn(),
+    };
+
+    await backfillPqAction({
+      period: '30d',
+      batch: true,
+      dryRun: true,
+      quiet: true,
+      client: mockClient,
+    });
+    expect(mockClient.submit).not.toHaveBeenCalled();
+
+    await backfillPqAction({
+      period: '30d',
+      batch: true,
+      wait: true,
+      pollInterval: 1,
+      yes: true,
+      quiet: true,
+      client: mockClient,
+    });
+    expect(mockClient.submit).toHaveBeenCalledTimes(1);
+
+    const pqRows = testDb
+      .prepare("SELECT * FROM insights WHERE session_id = 's-refl-1' AND type = 'prompt_quality'")
+      .all();
+    expect(pqRows).toHaveLength(1);
   });
 });

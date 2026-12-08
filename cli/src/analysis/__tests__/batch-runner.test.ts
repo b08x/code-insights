@@ -13,6 +13,7 @@ vi.mock('../../utils/config.js', () => ({
 }));
 
 import {
+  findBackfillPqSessionIds,
   makeBatchCustomId,
   prepareBatchRequests,
   submitBatchJobs,
@@ -407,5 +408,110 @@ describe('batch-runner', () => {
     expect(idB.length).toBeLessThanOrEqual(64);
     expect(idA).not.toBe(idB);
     expect(idA).toBe(makeBatchCustomId(`${sharedPrefix}_one`, 'prompt_quality'));
+  });
+
+  it('findBackfillPqSessionIds finds missing and outdated PQ sessions respecting period, project, and limit', () => {
+    const nowIso = new Date().toISOString();
+    const oldIso = new Date(Date.now() - 45 * 86400000).toISOString();
+
+    testDb.exec(`
+      INSERT INTO projects (id, name, path, last_activity) VALUES
+        ('p1', 'proj-one', '/tmp/p1', datetime('now')),
+        ('p2', 'proj-two', '/tmp/p2', datetime('now'));
+
+      INSERT INTO sessions (id, project_id, project_name, project_path, started_at, ended_at, message_count) VALUES
+        ('s-missing-recent', 'p1', 'proj-one', '/tmp/p1', '${nowIso}', '${nowIso}', 4),
+        ('s-outdated-recent', 'p1', 'proj-one', '/tmp/p1', '${nowIso}', '${nowIso}', 4),
+        ('s-uptodate-recent', 'p1', 'proj-one', '/tmp/p1', '${nowIso}', '${nowIso}', 4),
+        ('s-missing-old', 'p1', 'proj-one', '/tmp/p1', '${oldIso}', '${oldIso}', 4),
+        ('s-other-proj', 'p2', 'proj-two', '/tmp/p2', '${nowIso}', '${nowIso}', 4);
+
+      INSERT INTO insights (id, session_id, project_id, project_name, type, title, summary, content, confidence, metadata, timestamp) VALUES
+        ('i-1', 's-missing-recent', 'p1', 'proj-one', 'summary', 'Sum', 'Sum', 'Body', 0.8, '{}', '${nowIso}'),
+        ('i-2', 's-outdated-recent', 'p1', 'proj-one', 'summary', 'Sum', 'Sum', 'Body', 0.8, '{}', '${nowIso}'),
+        ('i-3', 's-outdated-recent', 'p1', 'proj-one', 'prompt_quality', 'PQ', 'PQ', 'Old', 0.8, '{}', '${nowIso}'),
+        ('i-4', 's-uptodate-recent', 'p1', 'proj-one', 'summary', 'Sum', 'Sum', 'Body', 0.8, '{}', '${nowIso}'),
+        ('i-5', 's-uptodate-recent', 'p1', 'proj-one', 'prompt_quality', 'PQ', 'PQ', 'New', 0.8, '{"findings":[]}', '${nowIso}'),
+        ('i-6', 's-missing-old', 'p1', 'proj-one', 'summary', 'Sum', 'Sum', 'Body', 0.8, '{}', '${oldIso}'),
+        ('i-7', 's-other-proj', 'p2', 'proj-two', 'summary', 'Sum', 'Sum', 'Body', 0.8, '{}', '${nowIso}');
+    `);
+
+    const all30d = findBackfillPqSessionIds({ period: '30d' });
+    expect(all30d.missingIds.sort()).toEqual(['s-missing-recent', 's-other-proj']);
+    expect(all30d.outdatedIds).toEqual(['s-outdated-recent']);
+    expect(all30d.sessionIds.sort()).toEqual(['s-missing-recent', 's-other-proj', 's-outdated-recent']);
+
+    const p1Only = findBackfillPqSessionIds({ period: '30d', project: 'proj-one' });
+    expect(p1Only.sessionIds.sort()).toEqual(['s-missing-recent', 's-outdated-recent']);
+
+    const limited = findBackfillPqSessionIds({ period: '30d', limit: 1 });
+    expect(limited.sessionIds).toHaveLength(1);
+  });
+
+  it('prepares and collects PQ-only batch without overwriting existing non-PQ insights', async () => {
+    seedSession(testDb, 's-pq-only', [
+      { id: 'm1', type: 'user', content: 'First prompt' },
+      { id: 'm2', type: 'assistant', content: 'First reply' },
+      { id: 'm3', type: 'user', content: 'Second prompt' },
+      { id: 'm4', type: 'assistant', content: 'Second reply' },
+    ]);
+    seedSession(testDb, 's-pq-short', [
+      { id: 'm5', type: 'user', content: 'Only one prompt' },
+      { id: 'm6', type: 'assistant', content: 'Reply' },
+    ]);
+    testDb.exec(`
+      INSERT INTO insights (id, session_id, project_id, project_name, type, title, summary, content, confidence, metadata, timestamp) VALUES
+        ('sum-1', 's-pq-only', 'p1', 'test-project', 'summary', 'Keep Me', 'Keep Me', 'Existing summary', 0.8, '{}', datetime('now')),
+        ('sum-2', 's-pq-short', 'p1', 'test-project', 'summary', 'Short', 'Short', 'Existing summary', 0.8, '{}', datetime('now'));
+    `);
+
+    const prepared = prepareBatchRequests({
+      provider: 'mistral',
+      model: 'mistral-small-latest',
+      promptQualityMissing: true,
+      passes: ['prompt_quality'],
+      period: '30d',
+    });
+
+    expect(prepared.skippedEmpty).toEqual(['s-pq-short']);
+    expect(prepared.chunks).toHaveLength(1);
+    expect(prepared.chunks[0].items.map(i => i.pass)).toEqual(['prompt_quality']);
+    expect(prepared.chunks[0].requests).toHaveLength(1);
+    expect(prepared.chunks[0].requests[0].customId).toBe('s-pq-only__prompt_quality');
+
+    const mockClient: BatchClient = {
+      provider: 'mistral',
+      maxRequestsPerBatch: 100,
+      submit: vi.fn().mockResolvedValue({ remoteJobId: 'rem-pq', status: 'pending' }),
+      getStatus: vi.fn().mockResolvedValue({
+        remoteJobId: 'rem-pq',
+        status: 'completed',
+        totalRequests: 1,
+        completedRequests: 1,
+        failedRequests: 0,
+      }),
+      getResults: vi.fn().mockResolvedValue([
+        { customId: 's-pq-only__prompt_quality', content: VALID_PQ_JSON, inputTokens: 30, outputTokens: 15, error: null },
+      ]),
+      cancel: vi.fn(),
+    };
+
+    const sub = await submitBatchJobs(mockClient, {
+      model: 'mistral-small-latest',
+      promptQualityMissing: true,
+      passes: ['prompt_quality'],
+      period: '30d',
+    });
+    expect(sub.batches).toHaveLength(1);
+
+    const collected = await collectBatchResults(sub.batches[0].batchId, mockClient);
+    expect(collected.collected).toBe(true);
+    expect(collected.completedSessions).toEqual(['s-pq-only']);
+
+    const insights = testDb
+      .prepare('SELECT id, type FROM insights WHERE session_id = ? ORDER BY type ASC')
+      .all('s-pq-only') as Array<{ id: string; type: string }>;
+    expect(insights.map(r => r.type)).toEqual(['prompt_quality', 'summary']);
+    expect(insights.find(r => r.type === 'summary')?.id).toBe('sum-1');
   });
 });

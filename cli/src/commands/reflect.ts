@@ -2,8 +2,11 @@ import { Command } from 'commander';
 import { createInterface } from 'readline';
 import ora from 'ora';
 import chalk from 'chalk';
+import { findBackfillPqSessionIds } from '../analysis/batch-runner.js';
+import type { BatchClient } from '../llm/batch/types.js';
 import { loadConfig } from '../utils/config.js';
 import { getCurrentIsoWeek } from '../utils/date-utils.js';
+import { batchSubmitCommand, resolveBatchProviderAndModel } from './batch.js';
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -427,11 +430,109 @@ async function backfillAction(options: {
   console.log();
 }
 
-async function backfillPqAction(options: {
+export interface BackfillPqOptions {
   period?: string;
   project?: string;
   dryRun?: boolean;
-}): Promise<void> {
+  batch?: boolean;
+  provider?: string;
+  model?: string;
+  wait?: boolean;
+  pollInterval?: number;
+  limit?: number;
+  yes?: boolean;
+  quiet?: boolean;
+  client?: BatchClient;
+}
+
+export async function backfillPqAction(options: BackfillPqOptions): Promise<void> {
+  if (options.batch) {
+    const resolved = options.client
+      ? {
+          provider: options.client.provider,
+          model: options.model ?? resolveBatchProviderAndModel({ provider: options.client.provider }).model,
+        }
+      : resolveBatchProviderAndModel({ provider: options.provider, model: options.model });
+
+    const { missingIds, outdatedIds, sessionIds } = findBackfillPqSessionIds({
+      period: options.period || 'all',
+      project: options.project,
+      limit: options.limit,
+    });
+    const missingSet = new Set(missingIds);
+    const outdatedSet = new Set(outdatedIds);
+    const missingCount = sessionIds.filter(id => missingSet.has(id)).length;
+    const outdatedCount = sessionIds.filter(id => outdatedSet.has(id)).length;
+    const count = sessionIds.length;
+
+    if (count === 0) {
+      if (options.quiet) {
+        process.stdout.write(JSON.stringify({ batches: [], skippedOversized: [], skippedEmpty: [], count: 0 }) + '\n');
+      } else {
+        console.log();
+        console.log(chalk.green('  All sessions already have up-to-date PQ analysis.'));
+        console.log();
+      }
+      return;
+    }
+
+    if (!options.quiet) {
+      console.log();
+      if (missingCount > 0 && outdatedCount > 0) {
+        console.log(chalk.cyan(`  Found ${missingCount} session${missingCount !== 1 ? 's' : ''} missing PQ analysis and ${outdatedCount} with outdated analysis. Processing ${count} total.`));
+      } else if (missingCount > 0) {
+        console.log(chalk.cyan(`  Found ${missingCount} session${missingCount !== 1 ? 's' : ''} missing PQ analysis.`));
+      } else {
+        console.log(chalk.cyan(`  Found ${outdatedCount} session${outdatedCount !== 1 ? 's' : ''} with outdated PQ analysis.`));
+      }
+      console.log(chalk.dim(`  This will submit up to ${count} prompt-quality request${count !== 1 ? 's' : ''} via ${resolved.provider}/${resolved.model} Batch API.`));
+    }
+
+    if (options.dryRun) {
+      if (options.quiet) {
+        process.stdout.write(
+          JSON.stringify({
+            dryRun: true,
+            count,
+            missingCount,
+            outdatedCount,
+            provider: resolved.provider,
+            model: resolved.model,
+          }) + '\n'
+        );
+      } else {
+        console.log(chalk.dim('  (dry run — no changes made)'));
+        console.log();
+      }
+      return;
+    }
+
+    if (!options.yes && !options.quiet) {
+      const confirmed = await confirmPrompt('  Continue?');
+      if (!confirmed) {
+        console.log(chalk.dim('  Aborted.'));
+        console.log();
+        return;
+      }
+      console.log();
+    }
+
+    await batchSubmitCommand({
+      provider: resolved.provider,
+      model: resolved.model,
+      sessionIds,
+      promptQuality: true,
+      period: options.period,
+      project: options.project,
+      limit: options.limit,
+      wait: options.wait,
+      pollInterval: options.pollInterval,
+      quiet: options.quiet,
+      client: options.client,
+    });
+    return;
+  }
+
   const baseUrl = getBaseUrl();
   await checkServer(baseUrl);
   await checkLlmConfigured(baseUrl);
@@ -461,7 +562,10 @@ async function backfillPqAction(options: {
   // Merge and deduplicate — a session could appear in both lists if it has an outdated PQ row
   // and also got queued via missing detection (shouldn't happen but defensive merge).
   const mergedSet = new Set([...missingIds, ...outdatedIds]);
-  const sessionIds = Array.from(mergedSet);
+  const allSessionIds = Array.from(mergedSet);
+  const sessionIds = options.limit !== undefined
+    ? allSessionIds.slice(0, Math.max(1, Math.floor(options.limit)))
+    : allSessionIds;
   const count = sessionIds.length;
 
   console.log();
@@ -479,6 +583,9 @@ async function backfillPqAction(options: {
     console.log(chalk.cyan(`  Found ${outdatedCount} session${outdatedCount !== 1 ? 's' : ''} with outdated PQ analysis.`));
   }
   console.log(chalk.dim(`  This will make ${count} LLM call${count !== 1 ? 's' : ''}.`));
+  if (count >= 10) {
+    console.log(chalk.dim('  Tip: Pass --batch to process asynchronously at 50% cost via Mistral or OpenRouter Batch API.'));
+  }
 
   if (options.dryRun) {
     console.log(chalk.dim('  (dry run — no changes made)'));
@@ -487,11 +594,13 @@ async function backfillPqAction(options: {
   }
 
   // Confirm before proceeding — each call costs tokens
-  const confirmed = await confirmPrompt('  Continue?');
-  if (!confirmed) {
-    console.log(chalk.dim('  Aborted.'));
-    console.log();
-    return;
+  if (!options.yes) {
+    const confirmed = await confirmPrompt('  Continue?');
+    if (!confirmed) {
+      console.log(chalk.dim('  Aborted.'));
+      console.log();
+      return;
+    }
   }
 
   console.log();
@@ -525,13 +634,47 @@ async function backfillPqAction(options: {
 
 const backfillCommand = new Command('backfill')
   .description('Extract facets for sessions that have insights but are missing pattern data')
-  .option('-p, --period <period>', 'Time range: 7d, 30d, 90d, all', 'all')
+  .option('-p, --period <period>', 'Time range: 7d, 30d, 90d, all, or YYYY-WNN', 'all')
   .option('--project <name>', 'Scope to a single project')
   .option('--dry-run', 'Show count without backfilling')
   .option('--prompt-quality', 'Run prompt quality analysis instead of facet extraction')
-  .action((options) => {
+  .option('--batch', 'Submit prompt quality analysis via asynchronous Batch API (Mistral or OpenRouter)')
+  .option('--provider <provider>', 'Batch provider (mistral | openrouter) when --batch is set')
+  .option('--model <id>', 'Model ID to use for batch inference')
+  .option('--wait', 'Poll until batch completes and collect results (with --batch)')
+  .option('--poll-interval <seconds>', 'Polling interval in seconds when --wait is set')
+  .option('--limit <n>', 'Maximum number of sessions to process')
+  .option('-y, --yes', 'Skip confirmation prompt')
+  .option('-q, --quiet', 'Machine-readable JSON output (with --batch)')
+  .action(async (options) => {
+    const limit = options.limit !== undefined ? parseInt(options.limit, 10) : undefined;
+    const pollInterval = options.pollInterval !== undefined ? parseInt(options.pollInterval, 10) : undefined;
+    if (options.batch && !options.promptQuality) {
+      console.error(chalk.red('  --batch is currently supported only with --prompt-quality.'));
+      process.exit(1);
+    }
     if (options.promptQuality) {
-      return backfillPqAction(options);
+      try {
+        await backfillPqAction({
+          period: options.period,
+          project: options.project,
+          dryRun: options.dryRun,
+          batch: options.batch,
+          provider: options.provider,
+          model: options.model,
+          wait: options.wait,
+          pollInterval,
+          limit,
+          yes: options.yes,
+          quiet: options.quiet,
+        });
+      } catch (err) {
+        if (!options.quiet) {
+          console.error(chalk.red(`  Backfill failed: ${err instanceof Error ? err.message : String(err)}`));
+        }
+        process.exit(1);
+      }
+      return;
     }
     return backfillAction(options);
   });

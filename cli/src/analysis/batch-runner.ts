@@ -189,9 +189,119 @@ export function makeBatchCustomId(
   return `b_${createHash('sha256').update(`${sessionId}${suffix}`).digest('hex').slice(0, 32)}`;
 }
 
+const ISO_WEEK_RE = /^(\d{4})-W(\d{2})$/;
+
+function buildPeriodConditions(period?: string): { clauses: string[]; params: unknown[] } {
+  if (!period || period === 'all') {
+    return { clauses: [], params: [] };
+  }
+
+  const weekMatch = ISO_WEEK_RE.exec(period);
+  if (weekMatch) {
+    const year = parseInt(weekMatch[1], 10);
+    const week = parseInt(weekMatch[2], 10);
+    if (week >= 1 && week <= 53) {
+      const jan4 = new Date(Date.UTC(year, 0, 4));
+      const jan4Day = jan4.getUTCDay();
+      const daysToMonday = jan4Day === 0 ? 6 : jan4Day - 1;
+      const week1Monday = new Date(jan4.getTime() - daysToMonday * 86400000);
+      const start = new Date(week1Monday.getTime() + (week - 1) * 7 * 86400000);
+      const end = new Date(start.getTime() + 7 * 86400000);
+      return {
+        clauses: ['s.started_at >= ?', 's.started_at < ?'],
+        params: [start.toISOString(), end.toISOString()],
+      };
+    }
+  }
+
+  const days = period === '7d' ? 7 : period === '30d' ? 30 : period === '90d' ? 90 : 0;
+  if (days > 0) {
+    return {
+      clauses: ['s.started_at >= ?'],
+      params: [new Date(Date.now() - days * 86400000).toISOString()],
+    };
+  }
+
+  return { clauses: [], params: [] };
+}
+
+export interface BackfillPqCandidates {
+  missingIds: string[];
+  outdatedIds: string[];
+  sessionIds: string[];
+}
+
+/**
+ * Find sessions that are missing prompt_quality insights or have outdated PQ metadata
+ * (lacking `findings` array), scoped by period, project, and optional limit.
+ */
+export function findBackfillPqSessionIds(options: {
+  period?: string;
+  project?: string;
+  limit?: number;
+} = {}): BackfillPqCandidates {
+  const db = getDb();
+  const baseConditions = ['s.deleted_at IS NULL'];
+  const baseParams: unknown[] = [];
+
+  const periodFilter = buildPeriodConditions(options.period);
+  baseConditions.push(...periodFilter.clauses);
+  baseParams.push(...periodFilter.params);
+
+  if (options.project) {
+    baseConditions.push('(s.project_id = ? OR s.project_name = ?)');
+    baseParams.push(options.project, options.project);
+  }
+
+  const where = `WHERE ${baseConditions.join(' AND ')}`;
+
+  const missingRows = db
+    .prepare(
+      `SELECT DISTINCT i.session_id
+       FROM insights i
+       JOIN sessions s ON i.session_id = s.id
+       ${where}
+       AND i.type != 'prompt_quality'
+       AND NOT EXISTS (
+         SELECT 1 FROM insights pq
+         WHERE pq.session_id = i.session_id AND pq.type = 'prompt_quality'
+       )
+       ORDER BY s.started_at DESC`
+    )
+    .all(...baseParams) as Array<{ session_id: string }>;
+
+  const outdatedRows = db
+    .prepare(
+      `SELECT DISTINCT i.session_id
+       FROM insights i
+       JOIN sessions s ON i.session_id = s.id
+       ${where}
+       AND i.type = 'prompt_quality'
+       AND json_type(i.metadata, '$.findings') IS NULL
+       ORDER BY s.started_at DESC`
+    )
+    .all(...baseParams) as Array<{ session_id: string }>;
+
+  const missingIds = missingRows.map(r => r.session_id);
+  const outdatedIds = outdatedRows.map(r => r.session_id);
+  const merged = Array.from(new Set([...missingIds, ...outdatedIds]));
+  const sessionIds =
+    options.limit !== undefined ? merged.slice(0, Math.max(1, Math.floor(options.limit))) : merged;
+
+  return { missingIds, outdatedIds, sessionIds };
+}
+
 function selectTargetSessionIds(options: PrepareBatchOptions): string[] {
   if (options.sessionIds && options.sessionIds.length > 0) {
     return options.sessionIds;
+  }
+
+  if (options.promptQualityMissing) {
+    return findBackfillPqSessionIds({
+      period: options.period,
+      project: options.project,
+      limit: options.limit,
+    }).sessionIds;
   }
 
   const db = getDb();
@@ -318,8 +428,12 @@ export function prepareBatchRequests(options: PrepareBatchOptions): PrepareBatch
   const maxTokens = options.maxTokens ?? batchCfg?.maxTokens;
   const maxRequestsPerBatch =
     options.maxRequestsPerBatch ?? DEFAULT_MAX_REQUESTS_PER_BATCH[options.provider];
-  const maxBytesPerBatch = options.maxBytesPerBatch ?? DEFAULT_MAX_BYTES_PER_BATCH;
+  const maxBytesPerBatch =
+    options.maxBytesPerBatch ?? DEFAULT_MAX_BYTES_PER_BATCH_BY_PROVIDER[options.provider];
   const targetSessionIds = selectTargetSessionIds(options);
+  const passes = new Set(options.passes ?? ['session', 'prompt_quality']);
+  const includeSessionPass = passes.has('session');
+  const includePqPass = passes.has('prompt_quality');
 
   const identity: StudentIdentity = {
     runner: `provider:${options.provider}`,
@@ -327,8 +441,8 @@ export function prepareBatchRequests(options: PrepareBatchOptions): PrepareBatch
     variant: null,
   };
   const studentKey = identityKey(identity);
-  const sessionPrompt = resolveAnalysisPrompt('session-analysis', identity);
-  const pqPrompt = resolveAnalysisPrompt('prompt-quality', identity);
+  const sessionPrompt = includeSessionPass ? resolveAnalysisPrompt('session-analysis', identity) : null;
+  const pqPrompt = includePqPass ? resolveAnalysisPrompt('prompt-quality', identity) : null;
 
   const groups: SessionRequestGroup[] = [];
   const skippedOversized: string[] = [];
@@ -588,8 +702,7 @@ export async function submitBatchJobs(
         estimatedCostUsd: chunk.estimatedCostUsd,
       });
     } catch (err) {
-      const causeMsg = err instanceof Error && err.cause ? ` (${String(err.cause)})` : '';
-      const msg = `${err instanceof Error ? err.message : String(err)}${causeMsg}`;
+      const msg = formatErrorChain(err);
       updateBatchJobStatus(batchId, {
         status: 'failed',
         errorMessage: msg,
@@ -853,8 +966,7 @@ async function submitReduceBatches(
     });
     return [reduceBatchId];
   } catch (err) {
-    const causeMsg = err instanceof Error && err.cause ? ` (${String(err.cause)})` : '';
-    const msg = `${err instanceof Error ? err.message : String(err)}${causeMsg}`;
+    const msg = formatErrorChain(err);
     updateBatchJobStatus(reduceBatchId, { status: 'failed', errorMessage: msg });
     for (const it of metaItems) {
       markFailed(it.sessionId, `Reduce batch submission failed: ${msg}`);
