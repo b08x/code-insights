@@ -156,9 +156,11 @@ function estimateRequestBytes(req: BatchRequestItem): number {
   return Buffer.byteLength(JSON.stringify(req), 'utf8') + 64;
 }
 
+const MAX_BATCH_CUSTOM_ID_LENGTH = 64;
+
 /**
- * Build a provider-safe custom_id restricted to `[a-z0-9_-]` (required by
- * OpenRouter/DeepSeek and compatible with Mistral).
+ * Build a provider-safe custom_id restricted to `[a-z0-9_-]` and capped at
+ * 64 characters (required by OpenRouter/DeepSeek and compatible with Mistral).
  */
 export function makeBatchCustomId(
   sessionId: string,
@@ -166,11 +168,25 @@ export function makeBatchCustomId(
   chunkIndex?: number
 ): string {
   const sanitized = sessionId.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  const suffix = chunkIndex !== undefined ? `__${pass}_${chunkIndex}` : `__${pass}`;
   const prefix =
     sanitized === sessionId
       ? sanitized
       : `${sanitized}_${createHash('sha256').update(sessionId).digest('hex').slice(0, 6)}`;
-  return chunkIndex !== undefined ? `${prefix}__${pass}_${chunkIndex}` : `${prefix}__${pass}`;
+  const full = `${prefix}${suffix}`;
+  if (full.length <= MAX_BATCH_CUSTOM_ID_LENGTH) {
+    return full;
+  }
+
+  // Cap at 64 chars while keeping a deterministic hash of the full sessionId
+  // so distinct long IDs (or case-only variants) never collide.
+  const hash = createHash('sha256').update(sessionId).digest('hex').slice(0, 8);
+  const maxSanitizedLen = MAX_BATCH_CUSTOM_ID_LENGTH - suffix.length - 1 - hash.length;
+  if (maxSanitizedLen >= 4) {
+    return `${sanitized.slice(0, maxSanitizedLen)}_${hash}${suffix}`;
+  }
+
+  return `b_${createHash('sha256').update(`${sessionId}${suffix}`).digest('hex').slice(0, 32)}`;
 }
 
 function selectTargetSessionIds(options: PrepareBatchOptions): string[] {

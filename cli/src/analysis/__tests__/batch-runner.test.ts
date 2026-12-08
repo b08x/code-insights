@@ -12,7 +12,12 @@ vi.mock('../../utils/config.js', () => ({
   loadConfig: () => ({}),
 }));
 
-import { prepareBatchRequests, submitBatchJobs, collectBatchResults } from '../batch-runner.js';
+import {
+  makeBatchCustomId,
+  prepareBatchRequests,
+  submitBatchJobs,
+  collectBatchResults,
+} from '../batch-runner.js';
 import { getBatchItems, getBatchJob, listBatchJobs } from '../../db/batch.js';
 import { enqueue } from '../../db/queue.js';
 import type { BatchClient } from '../../llm/batch/types.js';
@@ -374,5 +379,33 @@ describe('batch-runner', () => {
     for (const req of prepared.chunks[0].requests) {
       expect(req.responseFormat).toBeUndefined();
     }
+  });
+
+  it('caps custom_id at 64 characters while preserving uniqueness for long or non-lowercase session IDs', () => {
+    // Short IDs remain unchanged
+    expect(makeBatchCustomId('s-short', 'session')).toBe('s-short__session');
+    expect(makeBatchCustomId('s-short', 'prompt_quality')).toBe('s-short__prompt_quality');
+
+    // Reproduces the 65-char OpenRouter failure: 42-char codex ID + 6-char hash + __prompt_quality
+    const codexId = 'Codex_01a24dba-e8e0-7c31-89a6-9c183bdccc99';
+    for (const pass of ['session', 'prompt_quality', 'session_reduce'] as const) {
+      const id = makeBatchCustomId(codexId, pass);
+      expect(id.length).toBeLessThanOrEqual(64);
+      expect(id).toMatch(/^[a-z0-9_-]{1,64}$/);
+    }
+    const chunk0 = makeBatchCustomId(codexId, 'session_chunk', 0);
+    const chunk12 = makeBatchCustomId(codexId, 'session_chunk', 12);
+    expect(chunk0.length).toBeLessThanOrEqual(64);
+    expect(chunk12.length).toBeLessThanOrEqual(64);
+    expect(chunk0).not.toBe(chunk12);
+
+    // Distinct long IDs sharing a 100-char prefix must not collide
+    const sharedPrefix = 'a'.repeat(100);
+    const idA = makeBatchCustomId(`${sharedPrefix}_one`, 'prompt_quality');
+    const idB = makeBatchCustomId(`${sharedPrefix}_two`, 'prompt_quality');
+    expect(idA.length).toBeLessThanOrEqual(64);
+    expect(idB.length).toBeLessThanOrEqual(64);
+    expect(idA).not.toBe(idB);
+    expect(idA).toBe(makeBatchCustomId(`${sharedPrefix}_one`, 'prompt_quality'));
   });
 });
