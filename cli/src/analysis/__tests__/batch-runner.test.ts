@@ -354,4 +354,25 @@ describe('batch-runner', () => {
     const items = getBatchItems(batchId);
     expect(items.find(i => i.custom_id === 's-partial__prompt_quality')?.status).toBe('failed');
   });
+
+  it('omits responseFormat json_object from batch requests to avoid conflicting with <json> prompt tags', () => {
+    seedSession(testDb, 's-no-json-mode', [
+      { id: 'm1', type: 'user', content: 'Implement auth middleware' },
+      { id: 'm2', type: 'assistant', content: 'Added auth middleware.' },
+      { id: 'm3', type: 'user', content: 'Add tests for token expiry' },
+      { id: 'm4', type: 'assistant', content: 'Added token expiry tests.' },
+    ]);
+    enqueue('s-no-json-mode');
+
+    const prepared = prepareBatchRequests({
+      provider: 'openrouter',
+      model: 'google/gemini-3.8-flash:batch',
+    });
+
+    expect(prepared.chunks).toHaveLength(1);
+    expect(prepared.chunks[0].requests.length).toBeGreaterThanOrEqual(2);
+    for (const req of prepared.chunks[0].requests) {
+      expect(req.responseFormat).toBeUndefined();
+    }
+  });
 });

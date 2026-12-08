@@ -330,6 +330,7 @@ export function parseAnalysisResponse(response: string): ParseResult<AnalysisRes
 
   if (!parsed.summary || typeof parsed.summary.title !== 'string') {
     console.error('Invalid analysis response structure');
+    logParseErrorWithContext(preProcessed, new Error('Missing or invalid summary field'), 'analysis-structure', response);
     return {
       success: false,
       error: { error_type: 'invalid_structure', error_message: 'Missing or invalid summary field', response_length, response_preview: preview },
@@ -551,6 +552,7 @@ export function parsePromptQualityResponse(response: string): ParseResult<Prompt
 
   if (typeof parsed.efficiency_score !== 'number') {
     console.error('Invalid prompt quality response: missing efficiency_score');
+    logParseErrorWithContext(preProcessed, new Error('Missing or invalid efficiency_score field'), 'prompt-quality-structure', response);
     return {
       success: false,
       error: { error_type: 'invalid_structure', error_message: 'Missing or invalid efficiency_score field', response_length, response_preview: preview },

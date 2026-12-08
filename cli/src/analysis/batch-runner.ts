@@ -365,7 +365,6 @@ export function prepareBatchRequests(options: PrepareBatchOptions): PrepareBatch
         temperature,
         ...(maxTokens !== undefined ? { maxTokens } : {}),
         ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-        responseFormat: { type: 'json_object' },
       });
       groupItems.push({
         customId: sessionCustomId,
@@ -422,7 +421,6 @@ export function prepareBatchRequests(options: PrepareBatchOptions): PrepareBatch
           temperature,
           ...(maxTokens !== undefined ? { maxTokens } : {}),
           ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-          responseFormat: { type: 'json_object' },
         });
         groupItems.push({
           customId,
@@ -474,7 +472,6 @@ export function prepareBatchRequests(options: PrepareBatchOptions): PrepareBatch
           temperature,
           ...(maxTokens !== undefined ? { maxTokens } : {}),
           ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-          responseFormat: { type: 'json_object' },
         });
         groupItems.push({
           customId: pqCustomId,
@@ -782,7 +779,6 @@ async function submitReduceBatches(
       temperature,
       ...(maxTokens !== undefined ? { maxTokens } : {}),
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-      responseFormat: { type: 'json_object' },
     });
     metaItems.push({
       customId,
