@@ -142,6 +142,7 @@ app.get('/outdated', (c) => {
     CROSS JOIN json_each(sf.effective_patterns) je
     ${where}
     AND json_array_length(sf.effective_patterns) > 0
+    AND je.type = 'object'
     AND (json_extract(je.value, '$.category') IS NULL
          OR json_extract(je.value, '$.driver') IS NULL)
     UNION
@@ -151,6 +152,7 @@ app.get('/outdated', (c) => {
     CROSS JOIN json_each(sf.friction_points) je
     ${where}
     AND json_array_length(sf.friction_points) > 0
+    AND je.type = 'object'
     AND json_extract(je.value, '$.attribution') IS NULL
   `).all(...params, ...params) as Array<{ session_id: string }>;
 

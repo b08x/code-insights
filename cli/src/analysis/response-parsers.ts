@@ -449,8 +449,24 @@ export function parseAnalysisResponse(response: string): ParseResult<AnalysisRes
       parsed.facets.outcome_satisfaction = 'medium';
     }
 
-    if (!Array.isArray(parsed.facets.friction_points)) parsed.facets.friction_points = [];
-    if (!Array.isArray(parsed.facets.effective_patterns)) parsed.facets.effective_patterns = [];
+    parsed.facets.friction_points = Array.isArray(parsed.facets.friction_points)
+      ? parsed.facets.friction_points.flatMap((fp: unknown) => {
+          if (typeof fp === 'object' && fp !== null && !Array.isArray(fp)) return [fp as NonNullable<AnalysisResponse['facets']>['friction_points'][number]];
+          if (typeof fp === 'string' && fp.trim().length > 0) {
+            return [{ category: 'uncategorized', severity: 'medium', description: fp.trim(), resolution: '' }];
+          }
+          return [];
+        })
+      : [];
+    parsed.facets.effective_patterns = Array.isArray(parsed.facets.effective_patterns)
+      ? parsed.facets.effective_patterns.flatMap((ep: unknown) => {
+          if (typeof ep === 'object' && ep !== null && !Array.isArray(ep)) return [ep as NonNullable<AnalysisResponse['facets']>['effective_patterns'][number]];
+          if (typeof ep === 'string' && ep.trim().length > 0) {
+            return [{ category: 'uncategorized', description: ep.trim(), confidence: 50 }];
+          }
+          return [];
+        })
+      : [];
     
     // Ensure numeric fields have defaults to avoid NULLs in DB
     parsed.facets.iteration_count = typeof parsed.facets.iteration_count === 'number' 

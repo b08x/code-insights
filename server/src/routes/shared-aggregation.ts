@@ -184,19 +184,21 @@ export function getAggregatedData(
 
   const frictionCategories = db.prepare(`
     SELECT
-      json_extract(je.value, '$.category') as category,
+      CASE WHEN je.type = 'object' THEN json_extract(je.value, '$.category') END as category,
       COUNT(*) as count,
       AVG(CASE
+        WHEN je.type != 'object' THEN 1
         WHEN json_extract(je.value, '$.severity') = 'high' THEN 3
         WHEN json_extract(je.value, '$.severity') = 'medium' THEN 2
         ELSE 1
       END) as avg_severity,
-      json_group_array(json_extract(je.value, '$.description')) as examples,
+      json_group_array(CASE WHEN je.type = 'object' THEN json_extract(je.value, '$.description') END) as examples,
       json_group_array(sf.session_id) as session_ids
     FROM session_facets sf
     JOIN sessions s ON sf.session_id = s.id
     CROSS JOIN json_each(sf.friction_points) je
     ${where}
+    ${extraPrefix} je.type = 'object'
     GROUP BY category
     ORDER BY count DESC, avg_severity DESC
   `).all(...params) as Array<{ category: string; count: number; avg_severity: number; examples: string; session_ids: string }>;
@@ -207,16 +209,17 @@ export function getAggregatedData(
   // extraPrefix handles the case where where is '' (tests pass empty string) vs a WHERE clause.
   const effectivePatternsRaw = db.prepare(`
     SELECT
-      json_extract(je.value, '$.category') as category,
-      json_extract(je.value, '$.description') as description,
-      json_extract(je.value, '$.confidence') as confidence,
-      json_extract(je.value, '$.driver') as driver
+      CASE WHEN je.type = 'object' THEN json_extract(je.value, '$.category') END as category,
+      CASE WHEN je.type = 'object' THEN json_extract(je.value, '$.description') END as description,
+      CASE WHEN je.type = 'object' THEN json_extract(je.value, '$.confidence') END as confidence,
+      CASE WHEN je.type = 'object' THEN json_extract(je.value, '$.driver') END as driver
     FROM session_facets sf
     JOIN sessions s ON sf.session_id = s.id
     CROSS JOIN json_each(sf.effective_patterns) je
     ${where}
-    ${extraPrefix} json_extract(je.value, '$.confidence') >= 50
-    ORDER BY json_extract(je.value, '$.confidence') DESC
+    ${extraPrefix} je.type = 'object'
+    AND CASE WHEN je.type = 'object' THEN json_extract(je.value, '$.confidence') END >= 50
+    ORDER BY confidence DESC
   `).all(...params) as Array<{ category: string | null; description: string | null; confidence: number | null; driver: string | null }>;
 
   const outcomeDistribution = db.prepare(`

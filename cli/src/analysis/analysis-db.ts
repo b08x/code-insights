@@ -452,20 +452,37 @@ export function saveFacetsToDb(
 ): void {
   const db = getDb();
 
+  const normalizedFrictionPoints = Array.isArray(facets.friction_points)
+    ? facets.friction_points.flatMap((fp: unknown) => {
+        if (typeof fp === 'object' && fp !== null && !Array.isArray(fp)) return [fp];
+        if (typeof fp === 'string' && fp.trim().length > 0) {
+          return [{ category: 'uncategorized', severity: 'medium', description: fp.trim(), resolution: '' }];
+        }
+        return [];
+      })
+    : [];
+
   // Normalize pattern categories at write time so stored data is always clean.
   // This handles LLM variants (e.g., "task-decomposition" → "structured-planning")
   // before they hit the database, keeping aggregation queries simple.
   const normalizedPatterns = Array.isArray(facets.effective_patterns)
-    ? facets.effective_patterns.map(ep => {
+    ? facets.effective_patterns.flatMap((rawEp: unknown) => {
+        const ep =
+          typeof rawEp === 'object' && rawEp !== null && !Array.isArray(rawEp)
+            ? (rawEp as Record<string, unknown> & { category?: string })
+            : typeof rawEp === 'string' && rawEp.trim().length > 0
+              ? { description: rawEp.trim(), confidence: 50 }
+              : null;
+        if (!ep) return [];
         if (!ep.category) {
           // Should not happen with updated prompts — indicates model ignored category instruction.
           // Fall back to 'uncategorized' so these sessions don't trigger the outdated banner.
           console.warn('[pattern-monitor] saveFacetsToDb: effective_pattern missing category field, defaulting to uncategorized');
         }
-        return {
+        return [{
           ...ep,
           category: ep.category ? normalizePatternCategory(ep.category) : 'uncategorized',
-        };
+        }];
       })
     : [];
 
@@ -482,7 +499,7 @@ export function saveFacetsToDb(
   facets.had_course_correction ? 1 : 0,
   facets.course_correction_reason,
   facets.iteration_count,
-  JSON.stringify(Array.isArray(facets.friction_points) ? facets.friction_points : []),
+  JSON.stringify(normalizedFrictionPoints),
   JSON.stringify(normalizedPatterns),
   analysisVersion,
   provenance?.studentIdentity ?? null,

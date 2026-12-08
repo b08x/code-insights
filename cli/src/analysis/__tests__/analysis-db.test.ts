@@ -340,6 +340,33 @@ describe('saveFacetsToDb analysisVersion parameter', () => {
     // Verifies the constant that will be used as the default
     expect(ANALYSIS_VERSION).toBe('3.1.0');
   });
+
+  it('parseAnalysisResponse coerces string-array friction_points and effective_patterns into objects', () => {
+    const raw = JSON.stringify({
+      summary: { title: 'Test', content: 'Summary', bullets: [] },
+      decisions: [],
+      learnings: [],
+      friction_and_bugs: [],
+      facets: {
+        outcome_satisfaction: 'medium',
+        workflow_pattern: 'iterative',
+        had_course_correction: false,
+        iteration_count: 1,
+        friction_points: ['Raw string friction point', 42, null],
+        effective_patterns: ['Raw string pattern', null],
+      },
+    });
+
+    const parsed = parseAnalysisResponse(raw);
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.facets?.friction_points).toEqual([
+      { category: 'uncategorized', severity: 'medium', description: 'Raw string friction point', resolution: '' },
+    ]);
+    expect(parsed.data.facets?.effective_patterns).toEqual([
+      { category: 'uncategorized', description: 'Raw string pattern', confidence: 50 },
+    ]);
+  });
 });
 
 // ── saveSessionStepsToDb ──────────────────────────────────────────────────────

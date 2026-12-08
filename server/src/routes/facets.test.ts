@@ -788,4 +788,21 @@ describe('Facets routes', () => {
       expect(completeData).toMatchObject({ completed: 0, failed: 1, total: 1 });
     });
   });
+
+  describe('GET /api/facets/outdated', () => {
+    it('does not throw malformed JSON when friction_points or effective_patterns contain string elements', async () => {
+      seedProject('p1', 'test-project');
+      seedSession('s-bad-fp', 'p1');
+      seedFacets('s-bad-fp', {
+        friction_points: ['Raw string friction'] as any,
+        effective_patterns: ['Raw string pattern'] as any,
+      });
+
+      const app = createApp();
+      const res = await app.request('/api/facets/outdated?period=all');
+      expect(res.status).toBe(200);
+      const data = await res.json() as { count: number; sessionIds: string[] };
+      expect(data.count).toBe(0);
+    });
+  });
 });

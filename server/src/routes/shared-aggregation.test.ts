@@ -606,4 +606,21 @@ describe('buildWhereClause — ISO week period', () => {
     expect(params[2]).toBe('proj-abc');
     expect(where).toContain('s.project_id = ?');
   });
+
+  it('skips non-object elements in friction_points and effective_patterns without throwing malformed JSON', () => {
+    const db = initTestDb();
+    seedSessionWithFacets(db, 's-string-facets', {
+      frictionPoints: ['String friction item' as any],
+      effectivePatterns: ['String pattern item' as any],
+    });
+    seedSessionWithFacets(db, 's-valid-facets', {
+      frictionPoints: [{ category: 'tool-failure', severity: 'high', description: 'Build failed' }],
+      effectivePatterns: [{ category: 'structured-planning', description: 'Plan first', confidence: 90, driver: 'user-driven' }],
+    });
+
+    const result = getAggregatedData(db, 'WHERE s.deleted_at IS NULL', []);
+    expect(result.totalSessions).toBe(2);
+    expect(result.frictionCategories.map(c => c.category)).toEqual(['tool-failure']);
+    expect(result.effectivePatterns.map(p => p.category)).toEqual(['structured-planning']);
+  });
 });
