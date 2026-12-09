@@ -1,4 +1,6 @@
+import http from 'node:http';
 import { describe, it, expect, vi } from 'vitest';
+import { http1Fetch } from '../http1-fetch.js';
 import { MistralBatchClient } from '../mistral-batch.js';
 import { OpenRouterBatchClient } from '../openrouter-batch.js';
 import {
@@ -349,5 +351,91 @@ describe('fetchBatchModels', () => {
     expect(res.models[1].inputCostPer1M).toBe(2.0);
     expect(res.models[1].outputCostPer1M).toBe(6.0);
     expect(res.models[1].defaultTemperature).toBe(0.3);
+  });
+});
+
+describe('http1Fetch', () => {
+  it('sends HTTP/1.1 POST with Content-Length and returns standard Response', async () => {
+    let receivedMethod: string | undefined;
+    let receivedContentLength: string | undefined;
+    let receivedBody = '';
+
+    const server = http.createServer((req, res) => {
+      receivedMethod = req.method;
+      receivedContentLength = req.headers['content-length'];
+      const chunks: Buffer[] = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        receivedBody = Buffer.concat(chunks).toString('utf8');
+        res.writeHead(200, { 'content-type': 'application/json', 'x-test': 'ok' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+
+    try {
+      const payload = JSON.stringify({ hello: 'world' });
+      const res = await http1Fetch(
+        new Request(`http://127.0.0.1:${addr.port}/v1/batches`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: payload,
+        })
+      );
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get('x-test')).toBe('ok');
+      expect(await res.json()).toEqual({ ok: true });
+      expect(receivedMethod).toBe('POST');
+      expect(receivedContentLength).toBe(String(Buffer.byteLength(payload)));
+      expect(receivedBody).toBe(payload);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it('handles 204 No Content without throwing on null body', async () => {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(204);
+      res.end();
+    });
+
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+
+    try {
+      const res = await http1Fetch(`http://127.0.0.1:${addr.port}/empty`);
+      expect(res.status).toBe(204);
+      expect(await res.text()).toBe('');
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it('rejects immediately when AbortSignal is already aborted', async () => {
+    const controller = new AbortController();
+    controller.abort(new DOMException('Aborted', 'AbortError'));
+    await expect(
+      http1Fetch('http://127.0.0.1:1/never', { signal: controller.signal })
+    ).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('wraps socket errors as TypeError("fetch failed") for SDK retryConnectionErrors', async () => {
+    const server = http.createServer((req, _res) => {
+      req.socket.destroy();
+    });
+
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+
+    try {
+      await expect(http1Fetch(`http://127.0.0.1:${addr.port}/drop`)).rejects.toThrow(
+        new TypeError('fetch failed')
+      );
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
   });
 });

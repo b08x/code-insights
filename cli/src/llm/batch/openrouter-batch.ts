@@ -1,6 +1,8 @@
 import { OpenRouter } from '@openrouter/sdk';
+import { HTTPClient } from '@openrouter/sdk/lib/http.js';
 import type { BatchObject } from '@openrouter/sdk/models/batchobject.js';
 import type { BatchResult } from '@openrouter/sdk/models/batchresult.js';
+import { http1Fetch } from './http1-fetch.js';
 import {
   DEFAULT_MAX_REQUESTS_PER_BATCH,
   type BatchClient,
@@ -118,6 +120,7 @@ export class OpenRouterBatchClient implements BatchClient {
       options.client ??
       new OpenRouter({
         apiKey: options.apiKey,
+        httpClient: new HTTPClient({ fetcher: http1Fetch }),
         retryConfig: {
           strategy: 'backoff',
           backoff: {

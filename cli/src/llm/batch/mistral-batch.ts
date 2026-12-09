@@ -1,4 +1,6 @@
 import { Mistral } from '@mistralai/mistralai';
+import { HTTPClient } from '@mistralai/mistralai/lib/http.js';
+import { http1Fetch } from './http1-fetch.js';
 import {
   DEFAULT_MAX_REQUESTS_PER_BATCH,
   type BatchClient,
@@ -115,7 +117,22 @@ export class MistralBatchClient implements BatchClient {
   private readonly client: Mistral;
 
   constructor(options: MistralBatchClientOptions) {
-    this.client = options.client ?? new Mistral({ apiKey: options.apiKey });
+    this.client =
+      options.client ??
+      new Mistral({
+        apiKey: options.apiKey,
+        httpClient: new HTTPClient({ fetcher: http1Fetch }),
+        retryConfig: {
+          strategy: 'backoff',
+          backoff: {
+            initialInterval: 500,
+            maxInterval: 10000,
+            exponent: 2,
+            maxElapsedTime: 30000,
+          },
+          retryConnectionErrors: true,
+        },
+      });
     this.maxRequestsPerBatch = options.maxRequestsPerBatch ?? DEFAULT_MAX_REQUESTS_PER_BATCH.mistral;
   }
 
