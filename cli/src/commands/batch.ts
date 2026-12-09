@@ -226,7 +226,7 @@ async function waitAndCollectBatches(
 
 export async function batchSubmitCommand(opts: BatchSubmitOptions = {}): Promise<SubmittedBatchSummary[]> {
   const batchCfg = loadConfig()?.batch;
-  const { quiet = false, wait = false, pollInterval = batchCfg?.pollInterval ?? 15 } = opts;
+  const { quiet = false, wait = true, pollInterval = batchCfg?.pollInterval ?? 15 } = opts;
   const log = quiet ? () => {} : console.log.bind(console);
 
   const { provider, model } = opts.client
@@ -283,11 +283,14 @@ export async function batchSubmitCommand(opts: BatchSubmitOptions = {}): Promise
   }
 
   if (wait) {
-    await waitAndCollectBatches(
+    const { results } = await waitAndCollectBatches(
       submitted.batches.map(b => ({ batchId: b.batchId, client })),
       pollInterval,
       quiet
     );
+    if (quiet) {
+      process.stdout.write(JSON.stringify({ ...submitted, results }) + '\n');
+    }
   } else if (quiet) {
     process.stdout.write(JSON.stringify(submitted) + '\n');
   }
@@ -381,7 +384,8 @@ export async function batchCollectCommand(
   batchId?: string,
   opts: BatchCollectOptions = {}
 ): Promise<CollectBatchResult[]> {
-  const { quiet = false, wait = false, pollInterval = 15 } = opts;
+  const batchCfg = loadConfig()?.batch;
+  const { quiet = false, wait = true, pollInterval = batchCfg?.pollInterval ?? 15 } = opts;
 
   const targetJobs: BatchJobRow[] = batchId
     ? (() => {
@@ -789,8 +793,9 @@ export function buildBatchCommand(): Command {
     .description('Submit pending or unanalyzed sessions as a batch job')
     .option('--provider <provider>', 'Batch provider (mistral | openrouter)')
     .option('--model <id>', 'Model ID to use for batch inference')
-    .option('--wait', 'Poll until batch completes and collect results')
-    .option('--poll-interval <seconds>', 'Polling interval in seconds when --wait is set')
+    .option('--wait', 'Poll until batch completes and collect results (default)')
+    .option('--no-wait', 'Submit asynchronously and exit without waiting to collect results')
+    .option('--poll-interval <seconds>', 'Polling interval in seconds when waiting')
     .option('--unanalyzed', 'Select unanalyzed sessions instead of pending analysis_queue items')
     .option('--prompt-quality', 'Submit prompt quality analysis only for sessions missing or with outdated PQ insights')
     .option('-p, --period <period>', 'Filter sessions by period (7d, 30d, 90d, all, or YYYY-WNN) with --prompt-quality', 'all')
@@ -838,14 +843,15 @@ export function buildBatchCommand(): Command {
   batchCmd
     .command('collect [batch_id]')
     .description('Collect and persist results from completed batch job(s)')
-    .option('--wait', 'Poll until batch completes before collecting')
-    .option('--poll-interval <seconds>', 'Polling interval in seconds when --wait is set', '15')
+    .option('--wait', 'Poll until batch completes before collecting (default)')
+    .option('--no-wait', 'Check status once and exit without waiting if still in progress')
+    .option('--poll-interval <seconds>', 'Polling interval in seconds when waiting')
     .option('-q, --quiet', 'Machine-readable JSON output')
     .action(async (batchId: string | undefined, opts) => {
       try {
         await batchCollectCommand(batchId, {
           wait: opts.wait,
-          pollInterval: parseInt(opts.pollInterval, 10),
+          pollInterval: opts.pollInterval !== undefined ? parseInt(opts.pollInterval, 10) : undefined,
           quiet: opts.quiet,
         });
       } catch (err) {

@@ -97,6 +97,7 @@ describe('CLI batch commands', () => {
     const batches = await batchSubmitCommand({
       provider: 'mistral',
       model: 'mistral-small-latest',
+      wait: false,
       quiet: true,
       client: mockClient,
     });
@@ -180,6 +181,7 @@ describe('CLI batch commands', () => {
     const batches = await batchSubmitCommand({
       provider: 'mistral',
       model: 'mistral-small-latest',
+      wait: false,
       quiet: true,
       client: mockClient,
     });
@@ -333,6 +335,7 @@ describe('CLI batch commands', () => {
       model: 'mistral-small-latest',
       promptQuality: true,
       period: '30d',
+      wait: false,
       quiet: true,
       client: mockClient,
     });
@@ -392,5 +395,96 @@ describe('CLI batch commands', () => {
       .prepare("SELECT * FROM insights WHERE session_id = 's-refl-1' AND type = 'prompt_quality'")
       .all();
     expect(pqRows).toHaveLength(1);
+  });
+
+  it('batchSubmitCommand collects automatically by default when wait is omitted', async () => {
+    seedSession(testDb, 's-auto-1');
+    enqueue('s-auto-1');
+
+    const mockClient: BatchClient = {
+      provider: 'mistral',
+      maxRequestsPerBatch: 100,
+      submit: vi.fn().mockResolvedValue({ remoteJobId: 'rem-auto-1', status: 'pending' }),
+      getStatus: vi.fn().mockResolvedValue({
+        remoteJobId: 'rem-auto-1',
+        status: 'completed',
+        totalRequests: 2,
+        completedRequests: 2,
+        failedRequests: 0,
+      }),
+      getResults: vi.fn().mockResolvedValue([
+        { customId: 's-auto-1__session', content: VALID_SESSION_JSON, inputTokens: 50, outputTokens: 25, error: null },
+        { customId: 's-auto-1__prompt_quality', content: VALID_PQ_JSON, inputTokens: 40, outputTokens: 20, error: null },
+      ]),
+      cancel: vi.fn(),
+    };
+
+    const batches = await batchSubmitCommand({
+      provider: 'mistral',
+      model: 'mistral-small-latest',
+      pollInterval: 1,
+      quiet: true,
+      client: mockClient,
+    });
+
+    expect(batches).toHaveLength(1);
+    expect(mockClient.getStatus).toHaveBeenCalled();
+    expect(mockClient.getResults).toHaveBeenCalled();
+    expect(getQueueStatus().completed).toBe(1);
+  });
+
+  it('batchCollectCommand polls until completion by default when wait is omitted', async () => {
+    seedSession(testDb, 's-auto-col-1');
+    enqueue('s-auto-col-1');
+
+    let statusCalls = 0;
+    const mockClient: BatchClient = {
+      provider: 'openrouter',
+      maxRequestsPerBatch: 100,
+      submit: vi.fn().mockResolvedValue({ remoteJobId: 'or-auto-col-1', status: 'in_progress' }),
+      getStatus: vi.fn().mockImplementation(async () => {
+        statusCalls++;
+        if (statusCalls === 1) {
+          return {
+            remoteJobId: 'or-auto-col-1',
+            status: 'in_progress' as const,
+            totalRequests: 2,
+            completedRequests: 0,
+            failedRequests: 0,
+          };
+        }
+        return {
+          remoteJobId: 'or-auto-col-1',
+          status: 'completed' as const,
+          totalRequests: 2,
+          completedRequests: 2,
+          failedRequests: 0,
+        };
+      }),
+      getResults: vi.fn().mockResolvedValue([
+        { customId: 's-auto-col-1__session', content: VALID_SESSION_JSON, inputTokens: 50, outputTokens: 25, error: null },
+        { customId: 's-auto-col-1__prompt_quality', content: VALID_PQ_JSON, inputTokens: 40, outputTokens: 20, error: null },
+      ]),
+      cancel: vi.fn(),
+    };
+
+    const batches = await batchSubmitCommand({
+      provider: 'openrouter',
+      model: 'openai/gpt-4o-mini',
+      wait: false,
+      quiet: true,
+      client: mockClient,
+    });
+
+    const collected = await batchCollectCommand(batches[0].batchId, {
+      pollInterval: 1,
+      quiet: true,
+      client: mockClient,
+    });
+
+    expect(statusCalls).toBe(2);
+    expect(collected).toHaveLength(1);
+    expect(collected[0].collected).toBe(true);
+    expect(getQueueStatus().completed).toBe(1);
   });
 });

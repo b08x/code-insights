@@ -178,8 +178,9 @@ export function buildQueueCommand(): Command {
     .option('--batch', 'Submit pending items as an async batch job (Mistral or OpenRouter)')
     .option('--provider <provider>', 'Batch provider when --batch is set (mistral | openrouter)')
     .option('--model <id>', 'Model ID when --batch is set')
-    .option('--wait', 'Poll until batch completes when --batch is set')
-    .option('--poll-interval <seconds>', 'Polling interval in seconds when --wait is set', '15')
+    .option('--wait', 'Poll until batch completes when --batch is set (default)')
+    .option('--no-wait', 'Submit asynchronously without waiting when --batch is set')
+    .option('--poll-interval <seconds>', 'Polling interval in seconds when waiting')
     .option('--project <name>', 'Filter by project name when --batch is set')
     .option('--limit <n>', 'Limit number of sessions when --batch is set')
     .action((opts) => queueProcessCommand({
@@ -193,7 +194,7 @@ export function buildQueueCommand(): Command {
       provider: opts.provider,
       model: opts.model,
       wait: opts.wait,
-      pollInterval: opts.pollInterval ? parseInt(opts.pollInterval, 10) : 15,
+      pollInterval: opts.pollInterval !== undefined ? parseInt(opts.pollInterval, 10) : undefined,
       project: opts.project,
       limit: opts.limit ? parseInt(opts.limit, 10) : undefined,
     }));
