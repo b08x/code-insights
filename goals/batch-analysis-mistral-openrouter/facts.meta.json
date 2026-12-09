@@ -1,0 +1,72 @@
+[
+  {
+    "id": "fact-1",
+    "text": "The CLI package includes @mistralai/mistralai and @openrouter/sdk dependencies for batch transport while existing real-time fetch() chat() implementations in mistral.ts and openrouter.ts remain unchanged.",
+    "comment": null,
+    "recommendedAutomatedVerification": true,
+    "automatedVerification": true
+  },
+  {
+    "id": "fact-2",
+    "text": "A shared BatchClient interface (submit, getStatus, getResults, cancel) has concrete adapters for Mistral (JSONL file upload + batch.jobs.create/get/cancel + files.download) and OpenRouter (batch.createBatches + status/results polling + cancel).",
+    "comment": null,
+    "recommendedAutomatedVerification": true,
+    "automatedVerification": true
+  },
+  {
+    "id": "fact-3",
+    "text": "SQLite schema adds batch_jobs and batch_items tables and links analysis_queue items via batch_id (or 'batched' status) so claimNext() and resetStale() never claim or reset in-flight batched sessions.",
+    "comment": null,
+    "recommendedAutomatedVerification": true,
+    "automatedVerification": true
+  },
+  {
+    "id": "fact-4",
+    "text": "Batch request building emits independent single-call requests for both session and prompt_quality passes (customId '<sessionId>:session' and '<sessionId>:prompt_quality') using the same SFL prompt builders and schemas as the standard pipeline.",
+    "comment": null,
+    "recommendedAutomatedVerification": true,
+    "automatedVerification": true
+  },
+  {
+    "id": "fact-5",
+    "text": "Oversized sessions that exceed maxInputTokens and require multi-chunk plus sequential merge are skipped by batch submission and left 'pending' in analysis_queue with an informative log message.",
+    "comment": null,
+    "recommendedAutomatedVerification": true,
+    "automatedVerification": true
+  },
+  {
+    "id": "fact-6",
+    "text": "Users can run batch analysis via `code-insights queue process --batch` or `code-insights batch submit|status|collect|cancel`, with optional `--provider mistral|openrouter`, `--model <id>`, `--wait`, `--poll-interval`, `--unanalyzed`, `--project <name>`, and `--limit <n>` flags.",
+    "comment": null,
+    "recommendedAutomatedVerification": true,
+    "automatedVerification": true
+  },
+  {
+    "id": "fact-7",
+    "text": "When `--wait` is used, the CLI polls until the batch completes and handles SIGINT gracefully by leaving the batch job persisted in SQLite so `batch collect` can finish it later.",
+    "comment": null,
+    "recommendedAutomatedVerification": true,
+    "automatedVerification": true
+  },
+  {
+    "id": "fact-8",
+    "text": "On `batch collect`, results are parsed with the existing response parsers and persisted (insights, session title, analysis_usage with cost calculation); sessions where all submitted passes succeed are marked 'completed', while sessions with failed or missing passes are returned to 'pending' or marked failed via markFailed.",
+    "comment": null,
+    "recommendedAutomatedVerification": true,
+    "automatedVerification": true
+  },
+  {
+    "id": "fact-9",
+    "text": "Running `code-insights batch cancel <batchId>` cancels the remote provider job, updates the batch_jobs status to 'cancelled', and releases any linked analysis_queue items back to 'pending'.",
+    "comment": null,
+    "recommendedAutomatedVerification": true,
+    "automatedVerification": true
+  },
+  {
+    "id": "fact-10",
+    "text": "If a batch request set exceeds a provider's per-batch limit, it is automatically split into multiple batch jobs and tracked cleanly.",
+    "comment": null,
+    "recommendedAutomatedVerification": true,
+    "automatedVerification": true
+  }
+]
