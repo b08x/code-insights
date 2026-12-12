@@ -506,3 +506,35 @@ export function pruneTrivialSessions(ids: string[]): { deleted: number } {
   `).run(...ids);
   return { deleted: result.changes };
 }
+
+/**
+ * Return sessions that have 0 rows in the `messages` table and are not yet soft-deleted.
+ * These sessions fail analysis with "No messages found for this session."
+ */
+export function getEmptySessions(): TrivialSession[] {
+  const db = getDb();
+  return db.prepare(`
+    SELECT s.id, COALESCE(s.custom_title, s.generated_title) AS title, s.project_name, s.message_count
+    FROM sessions s
+    WHERE s.deleted_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id)
+    ORDER BY s.started_at DESC
+  `).all() as TrivialSession[];
+}
+
+/**
+ * Soft-delete sessions with no messages in the `messages` table.
+ * Unlike `pruneTrivialSessions`, this includes all source tools since a session
+ * with zero stored messages cannot be analyzed.
+ */
+export function pruneEmptySessions(ids: string[]): { deleted: number } {
+  if (ids.length === 0) return { deleted: 0 };
+  const db = getDb();
+  const placeholders = ids.map(() => '?').join(', ');
+  const result = db.prepare(`
+    UPDATE sessions
+    SET deleted_at = datetime('now')
+    WHERE id IN (${placeholders}) AND deleted_at IS NULL
+  `).run(...ids);
+  return { deleted: result.changes };
+}

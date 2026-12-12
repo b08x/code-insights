@@ -3,7 +3,7 @@
 import { readFileSync } from 'fs';
 import { Command, Option } from 'commander';
 import { initCommand } from './commands/init.js';
-import { syncCommand, getTrivialSessions, pruneTrivialSessions } from './commands/sync.js';
+import { syncCommand, getTrivialSessions, pruneTrivialSessions, getEmptySessions, pruneEmptySessions } from './commands/sync.js';
 import { statusCommand } from './commands/status.js';
 import { installHookCommand, uninstallHookCommand } from './commands/install-hook.js';
 import { openCommand } from './commands/open.js';
@@ -51,18 +51,26 @@ syncCmd
   .command('prune')
   .description('Soft-delete sessions with ≤2 messages (trivial abandoned sessions)')
   .option('--hard', 'Permanently purge and tombstone so sessions are never re-imported on resync')
+  .option('--no-messages', 'Prune sessions that have 0 messages stored in the database')
+  .option('-y, --yes', 'Skip confirmation prompt')
   .action(async (opts) => {
     const chalk = (await import('chalk')).default;
     const { default: inquirer } = await import('inquirer');
     console.log(chalk.cyan('\n  Code Insights — Prune\n'));
 
-    const sessions = getTrivialSessions();
+    // Commander maps `--no-messages` to `opts.messages === false`
+    const emptyOnly = opts.messages === false;
+    const sessions = emptyOnly ? getEmptySessions() : getTrivialSessions();
     if (sessions.length === 0) {
-      console.log(chalk.green('  No trivial sessions found. Nothing to prune.'));
+      console.log(chalk.green(emptyOnly
+        ? '  No sessions with 0 messages found. Nothing to prune.'
+        : '  No trivial sessions found. Nothing to prune.'));
       return;
     }
 
-    console.log(chalk.white(`  Found ${sessions.length} session${sessions.length !== 1 ? 's' : ''} with ≤2 messages:\n`));
+    console.log(chalk.white(emptyOnly
+      ? `  Found ${sessions.length} session${sessions.length !== 1 ? 's' : ''} with no messages:\n`
+      : `  Found ${sessions.length} session${sessions.length !== 1 ? 's' : ''} with ≤2 messages:\n`));
     for (const s of sessions) {
       const label = s.title ?? chalk.dim('(no title)');
       console.log(`  ${chalk.dim('·')} ${label} ${chalk.dim(`[${s.project_name}, ${s.message_count} msg]`)}`);
@@ -70,14 +78,18 @@ syncCmd
     console.log('');
 
     const actionLabel = opts.hard ? 'Permanently purge and tombstone' : 'Soft-delete';
-    const { confirmed } = await inquirer.prompt<{ confirmed: boolean }>([
-      {
-        type: 'confirm',
-        name: 'confirmed',
-        message: `${actionLabel} these ${sessions.length} session${sessions.length !== 1 ? 's' : ''}?`,
-        default: false,
-      },
-    ]);
+    let confirmed = Boolean(opts.yes);
+    if (!confirmed) {
+      const answer = await inquirer.prompt<{ confirmed: boolean }>([
+        {
+          type: 'confirm',
+          name: 'confirmed',
+          message: `${actionLabel} these ${sessions.length} session${sessions.length !== 1 ? 's' : ''}?`,
+          default: false,
+        },
+      ]);
+      confirmed = answer.confirmed;
+    }
 
     if (!confirmed) {
       console.log(chalk.yellow('\n  Cancelled. No sessions were deleted.'));
@@ -86,11 +98,14 @@ syncCmd
 
     if (opts.hard) {
       const { purgeSessions } = await import('./db/purge.js');
-      const { purgedCount } = purgeSessions(undefined, { sessionIds: sessions.map((s) => s.id), reason: 'sync prune --hard' });
+      const reason = emptyOnly ? 'sync prune --no-messages --hard' : 'sync prune --hard';
+      const { purgedCount } = purgeSessions(undefined, { sessionIds: sessions.map((s) => s.id), reason });
       console.log(chalk.green(`\n  Permanently purged and tombstoned ${purgedCount} session${purgedCount !== 1 ? 's' : ''}.`));
       console.log(chalk.dim('  Tombstones in deleted_sessions ensure these will never be re-imported on resync.'));
     } else {
-      const { deleted } = pruneTrivialSessions(sessions.map((s) => s.id));
+      const { deleted } = emptyOnly
+        ? pruneEmptySessions(sessions.map((s) => s.id))
+        : pruneTrivialSessions(sessions.map((s) => s.id));
       console.log(chalk.green(`\n  Hidden ${deleted} session${deleted !== 1 ? 's' : ''}.`));
     }
   });

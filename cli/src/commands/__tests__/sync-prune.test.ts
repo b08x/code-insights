@@ -18,7 +18,7 @@ vi.mock('../../utils/telemetry.js', () => ({
   classifyError: vi.fn(),
 }));
 
-const { getTrivialSessions, pruneTrivialSessions } = await import('../sync.js');
+const { getTrivialSessions, pruneTrivialSessions, getEmptySessions, pruneEmptySessions } = await import('../sync.js');
 const { insertSessionWithProject } = await import('../../db/write.js');
 
 describe('sync prune logic', () => {
@@ -101,6 +101,51 @@ describe('sync prune logic', () => {
 
     // Verify it's still in DB but has deleted_at set
     const row = testDb.prepare('SELECT deleted_at FROM sessions WHERE id = ?').get('t1') as { deleted_at: string | null };
+    expect(row.deleted_at).not.toBeNull();
+  });
+
+  it('getEmptySessions returns sessions with 0 rows in messages table (including antigravity)', () => {
+    // Session with messageCount > 2 but 0 actual message rows
+    const emptyStale = makeParsedSession({ id: 'e1', messageCount: 10, messages: [] });
+    // Antigravity session with 0 actual message rows
+    const emptyAg = makeParsedSession({ id: 'e2', sourceTool: 'antigravity', messageCount: 0, messages: [] });
+    // Session with actual message rows
+    const withMsgs = makeParsedSession({
+      id: 'm1',
+      messageCount: 1,
+      messages: [
+        {
+          id: 'msg-1',
+          sessionId: 'm1',
+          type: 'user',
+          content: 'hello',
+          timestamp: new Date('2025-02-20T10:00:00Z'),
+        },
+      ],
+    });
+
+    insertSessionWithProject(emptyStale);
+    insertSessionWithProject(emptyAg);
+    insertSessionWithProject(withMsgs);
+    testDb.prepare(`
+      INSERT INTO messages (id, session_id, type, content, timestamp)
+      VALUES ('msg-1', 'm1', 'user', 'hello', '2025-02-20T10:00:00Z')
+    `).run();
+
+    const empty = getEmptySessions();
+    expect(empty.map((s) => s.id).sort()).toEqual(['e1', 'e2']);
+  });
+
+  it('pruneEmptySessions soft-deletes sessions with no messages', () => {
+    const empty = makeParsedSession({ id: 'e1', messageCount: 5, messages: [] });
+    insertSessionWithProject(empty);
+
+    expect(getEmptySessions()).toHaveLength(1);
+    const result = pruneEmptySessions(['e1']);
+    expect(result.deleted).toBe(1);
+    expect(getEmptySessions()).toHaveLength(0);
+
+    const row = testDb.prepare('SELECT deleted_at FROM sessions WHERE id = ?').get('e1') as { deleted_at: string | null };
     expect(row.deleted_at).not.toBeNull();
   });
 });

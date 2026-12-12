@@ -359,6 +359,7 @@ export async function insightsCheckCommand(opts: {
         }
 
         let successCount = 0;
+        let noMessagesCount = 0;
 
         for (let i = 0; i < rows.length; i++) {
           const row = rows[i];
@@ -398,11 +399,18 @@ export async function insightsCheckCommand(opts: {
             successCount++;
           } catch (err: any) {
             process.stdout.write('failed\n');
-            console.error(chalk.red(`  [Code Insights] ${err instanceof Error ? err.message : 'Analysis failed'}`));
+            const message = err instanceof Error ? err.message : 'Analysis failed';
+            if (message.includes('No messages found for this session')) {
+              noMessagesCount++;
+            }
+            console.error(chalk.red(`  [Code Insights] ${message}`));
           }
         }
 
         log(chalk.green(`Analyzed ${successCount} session${successCount !== 1 ? 's' : ''}.`));
+        if (noMessagesCount > 0) {
+          log(chalk.dim(`  Run: code-insights sync prune --no-messages to prune ${noMessagesCount} session${noMessagesCount !== 1 ? 's' : ''} with no messages`));
+        }
         return;
       }
 
